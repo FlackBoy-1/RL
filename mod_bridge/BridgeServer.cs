@@ -389,4 +389,24 @@ namespace CupheadRLBridge
                 __result = false;
         }
     }
+
+    [HarmonyPatch(typeof(Player), "GetButtonDown", new Type[] { typeof(int) })]
+    public static class Patch_Rewired_GetButtonDown
+    {
+        private static void Postfix(ref bool __result)
+        {
+            if (!Application.isFocused)
+                __result = false;
+        }
+    }
+
+    [HarmonyPatch(typeof(Player), "GetButtonUp", new Type[] { typeof(int) })]
+    public static class Patch_Rewired_GetButtonUp
+    {
+        private static void Postfix(ref bool __result)
+        {
+            if (!Application.isFocused)
+                __result = false;
+        }
+    }
 }

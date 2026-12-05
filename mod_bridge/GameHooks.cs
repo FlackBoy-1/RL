@@ -174,12 +174,16 @@ namespace CupheadRLBridge
                     Plugin.State.BossHpCurrent = Mathf.Max(0f, lvl.timeline.health - lvl.timeline.damage);
                 }
 
-                bool isDead = (stats != null && stats.Health <= 0);
-                if (lvl.Ending || (lvl.Started && isDead))
+                // Защита от ложного срабатывания в первые 0.8с загрузки/анимации входа на арену
+                if (lvl.Started && Plugin.State.EpisodeTimer > 0.8f)
                 {
-                    Plugin.State.EpisodeDone = true;
-                    Plugin.State.EpisodeWon = Level.Won;
-                    Plugin.State.EpisodeActive = false;
+                    bool isDead = (stats != null && stats.Health <= 0);
+                    if (lvl.Ending || isDead)
+                    {
+                        Plugin.State.EpisodeDone = true;
+                        Plugin.State.EpisodeWon = Level.Won;
+                        Plugin.State.EpisodeActive = false;
+                    }
                 }
             }
         }

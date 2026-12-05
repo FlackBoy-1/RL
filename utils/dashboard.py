@@ -137,7 +137,23 @@ def _dashboard_process_entry(db_path_str: str, config_path_str: str, shm_name: s
     state = {"active_view": "Прогресс по боссу", "eye_layer": "Кадр + Внимание (Attention)"}
 
     dpg.create_context()
-    dpg.create_viewport(title="Cuphead RL — R&D Telemetry & Neural Vision", width=1160, height=700)
+
+    # Подключаем системный шрифт Windows с поддержкой кириллицы (убираем '????')
+    with dpg.font_registry():
+        font_candidates = [
+            Path("C:/Windows/Fonts/segoeui.ttf"),
+            Path("C:/Windows/Fonts/arial.ttf"),
+            Path("C:/Windows/Fonts/tahoma.ttf"),
+        ]
+        for fp in font_candidates:
+            if fp.exists():
+                with dpg.font(str(fp), 16) as default_font:
+                    dpg.add_font_range_hint(dpg.mvFontRangeHint_Default)
+                    dpg.add_font_range_hint(dpg.mvFontRangeHint_Cyrillic)
+                dpg.bind_font(default_font)
+                break
+
+    dpg.create_viewport(title="Cuphead RL — R&D Телеметрия и Зрение Нейросети", width=1160, height=700)
 
     w, h = 256, 144
     init_tex = np.zeros((h, w, 4), dtype=np.float32)
