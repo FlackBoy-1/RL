@@ -1,0 +1,160 @@
+using System;
+using HarmonyLib;
+using UnityEngine;
+
+namespace CupheadRLBridge
+{
+    public static class GameControl
+    {
+        public static void RestartEpisode()
+        {
+            lock (Plugin.StateLock)
+            {
+                if (Plugin.State.Mode != BridgeMode.TRAIN) return;
+                Plugin.State.EpisodeDone = false;
+                Plugin.State.EpisodeWon = false;
+                Plugin.State.EpisodeTimer = 0f;
+                Plugin.State.AttemptCount++;
+            }
+            SceneLoader.ReloadLevel();
+        }
+
+        public static bool TeleportToBoss(string bossName)
+        {
+            lock (Plugin.StateLock)
+            {
+                if (Plugin.State.Mode != BridgeMode.TRAIN) return false;
+            }
+            try
+            {
+                Levels target = (Levels)Enum.Parse(typeof(Levels), bossName, true);
+                SceneLoader.LoadLevel(target, SceneLoader.Transition.Fade, SceneLoader.Icon.None, null);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning("Неизвестное имя босса для телепортации: " + bossName + " | " + ex.Message);
+                return false;
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(Level.Timeline), "DealDamage")]
+    public static class Patch_Timeline_DealDamage
+    {
+        private static void Postfix(Level.Timeline __instance, float damage)
+        {
+            if (damage <= 0f) return;
+            lock (Plugin.StateLock)
+            {
+                Plugin.State.PendingBossDamage += damage;
+                Plugin.State.BossHpMax = Mathf.Max(1f, __instance.health);
+                Plugin.State.BossHpCurrent = Mathf.Max(0f, __instance.health - __instance.damage);
+
+                int totalPhases = (__instance.events != null ? __instance.events.Count : 0) + 1;
+                Plugin.State.BossPhaseTotal = totalPhases;
+
+                float hpRatio = Plugin.State.BossHpCurrent / Plugin.State.BossHpMax;
+                int currentPhase = 1;
+                if (__instance.events != null)
+                {
+                    for (int i = 0; i < __instance.events.Count; i++)
+                    {
+                        if (hpRatio <= __instance.events[i].percentage)
+                            currentPhase++;
+                    }
+                }
+                if (currentPhase > Plugin.State.BossPhase)
+                {
+                    Plugin.State.BossPhase = currentPhase;
+                    Plugin.State.PendingPhaseChange = true;
+                }
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(PlayerStatsManager), "OnDealDamage")]
+    public static class Patch_Player_OnDealDamage
+    {
+        private static void Postfix(float damage)
+        {
+            if (damage <= 0f) return;
+            lock (Plugin.StateLock)
+            {
+                // Разница между общим уроном игрока и уроном в Timeline босса = урон по миньонам
+                if (Plugin.State.PendingBossDamage <= 0.001f)
+                    Plugin.State.PendingMinionDamage += damage;
+            }
+        }
+    }
+    [HarmonyPatch(typeof(PlayerStatsManager), "TakeDamage")]
+    public static class Patch_Player_TakeDamage
+    {
+        private static void Prefix(PlayerStatsManager __instance, out int __state)
+        {
+            __state = __instance.Health;
+        }
+
+        private static void Postfix(PlayerStatsManager __instance, int __state)
+        {
+            int lost = __state - __instance.Health;
+            if (lost > 0)
+            {
+                lock (Plugin.StateLock)
+                {
+                    Plugin.State.PendingDamageTaken += lost;
+                    Plugin.State.PlayerHp = __instance.Health;
+                }
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(PlayerStatsManager), "OnParry")]
+    public static class Patch_Player_OnParry
+    {
+        private static void Postfix()
+        {
+            lock (Plugin.StateLock)
+            {
+                Plugin.State.PendingParries += 1;
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(LevelPlayerMotor), "FixedUpdate")]
+    public static class Patch_Motor_FixedUpdate
+    {
+        private static void Postfix(LevelPlayerMotor __instance)
+        {
+            Level lvl = Level.Current;
+            if (lvl == null) return;
+
+            PlayerStatsManager stats = __instance.player != null ? __instance.player.stats : null;
+            lock (Plugin.StateLock)
+            {
+                Plugin.State.IsGrounded = __instance.Grounded;
+                Plugin.State.SceneName = lvl.CurrentLevel.ToString();
+                Plugin.State.LevelMode = lvl.playerMode.ToString();
+                Plugin.State.EpisodeActive = lvl.Started && !lvl.Ending;
+
+                if (stats != null)
+                {
+                    Plugin.State.PlayerHp = stats.Health;
+                    Plugin.State.SuperMeter = stats.SuperMeter;
+                }
+
+                if (lvl.timeline != null && lvl.timeline.health > 0f)
+                {
+                    Plugin.State.BossHpMax = lvl.timeline.health;
+                    Plugin.State.BossHpCurrent = Mathf.Max(0f, lvl.timeline.health - lvl.timeline.damage);
+                }
+
+                if (lvl.Ending || (stats != null && stats.Health <= 0))
+                {
+                    Plugin.State.EpisodeDone = true;
+                    Plugin.State.EpisodeWon = Level.Won;
+                }
+            }
+        }
+    }
+}
