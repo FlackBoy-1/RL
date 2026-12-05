@@ -1,0 +1,43 @@
+# Чекпоинты и веса моделей (не коммитить в Git)
+*.pt
+*.pth
+*.onnx
+
+# Базы метрик и SQLite
+*.db
+*.sqlite
+
+# Виртуальное окружение Python
+.venv/
+env/
+
+# Кэш Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Логи
+logs/
+*.log
+
+# Скомпилированные C#-артефакты
+bin/
+obj/
+*.dll
+*.exe
+*.pdb
+
+# IDE и редакторы
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Операционная система
+.DS_Store
+Thumbs.db
+
+# Кэши пакетов
+pip_cache/
+cache/
