@@ -1,3 +1,5 @@
+using System;
+using System.Runtime.InteropServices;
 using UnityEngine;
 
 namespace CupheadRLBridge
@@ -11,6 +13,50 @@ namespace CupheadRLBridge
         private Texture2D _bgTex;
         private Texture2D _offTex;
         private Texture2D _onTex;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetActiveWindow();
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        private const int GWL_STYLE = -16;
+        private const int WS_THICKFRAME = 0x00040000;
+        private const int WS_MAXIMIZEBOX = 0x00010000;
+
+        private IntPtr _hwnd = IntPtr.Zero;
+        private int _lastW;
+        private int _lastH;
+
+        private void Start()
+        {
+            _hwnd = GetActiveWindow();
+            if (_hwnd != IntPtr.Zero && !Screen.fullScreen)
+            {
+                int style = GetWindowLong(_hwnd, GWL_STYLE);
+                SetWindowLong(_hwnd, GWL_STYLE, style | WS_THICKFRAME | WS_MAXIMIZEBOX);
+            }
+            _lastW = Screen.width;
+            _lastH = Screen.height;
+        }
+
+        private void Update()
+        {
+            if (Screen.fullScreen) return;
+            if (Screen.width != _lastW || Screen.height != _lastH)
+            {
+                int targetH = Mathf.Max(360, Mathf.RoundToInt(Screen.width * 9f / 16f));
+                if (Mathf.Abs(Screen.height - targetH) > 2)
+                {
+                    Screen.SetResolution(Screen.width, targetH, false);
+                }
+                _lastW = Screen.width;
+                _lastH = targetH;
+            }
+        }
 
         private void InitStyles()
         {
