@@ -139,7 +139,7 @@ namespace CupheadRLBridge
                     Plugin.State.ActSpecial = s;
                     if (!float.IsNaN(epRew))
                     {
-                        Plugin.State.CurrentReward = epRew;
+                        Plugin.State.EpisodeReward = epRew;
                         if (epRew > Plugin.State.BestReward)
                             Plugin.State.BestReward = epRew;
                     }
