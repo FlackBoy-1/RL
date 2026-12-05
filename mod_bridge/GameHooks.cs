@@ -14,6 +14,8 @@ namespace CupheadRLBridge
                 Plugin.State.EpisodeDone = false;
                 Plugin.State.EpisodeWon = false;
                 Plugin.State.EpisodeActive = false;
+                Plugin.State.ManualExit = false;
+                Plugin.State.ManualExit = false;
                 Plugin.State.PlayerHp = 3;
                 Plugin.State.BossPhase = 1;
                 Plugin.State.EpisodeTimer = 0f;
@@ -145,6 +147,8 @@ namespace CupheadRLBridge
             {
                 lock (Plugin.StateLock)
                 {
+                    if (Plugin.State.EpisodeActive && !Plugin.State.EpisodeDone)
+                        Plugin.State.ManualExit = true;
                     Plugin.State.EpisodeActive = false;
                 }
                 return;

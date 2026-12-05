@@ -15,6 +15,8 @@ namespace CupheadRLBridge
         public bool EpisodeActive = false;
         public bool EpisodeDone = false;
         public bool EpisodeWon = false;
+        public bool ManualExit = false;
+        public bool SpeedLocked1x = false;
 
         // Базовые честные HUD-статусы героя
         public int PlayerHp = 3;
@@ -83,12 +85,21 @@ namespace CupheadRLBridge
 
         private void Update()
         {
+            if (Input.GetKeyDown(KeyCode.F8))
+            {
+                lock (StateLock)
+                {
+                    State.SpeedLocked1x = !State.SpeedLocked1x;
+                }
+            }
+
             lock (StateLock)
             {
                 if (State.Mode == BridgeMode.TRAIN && PauseManager.state != PauseManager.State.Paused)
                 {
-                    if (Math.Abs(Time.timeScale - State.TargetTimeScale) > 0.01f)
-                        Time.timeScale = State.TargetTimeScale;
+                    float desiredScale = State.SpeedLocked1x ? 1.0f : State.TargetTimeScale;
+                    if (Math.Abs(Time.timeScale - desiredScale) > 0.01f)
+                        Time.timeScale = desiredScale;
                     if (State.EpisodeActive)
                         State.EpisodeTimer += Time.unscaledDeltaTime * Time.timeScale;
                 }

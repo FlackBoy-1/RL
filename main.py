@@ -213,9 +213,21 @@ class AsyncRLRunner:
         print(f"[Train] Старт обучения | Boss={self.boss or 'Current'} | Warmup={warmup_steps} шагов | Device={self.trainer.device}")
 
         try:
+            waiting_for_battle = False
             for ep in range(1, max_episodes + 1):
                 if self._stop_event.is_set():
                     break
+
+                if waiting_for_battle and not self.dry_run:
+                    print("[Train] Пауза: вы вышли из боя в меню/на карту. Зайдите на любого босса для продолжения...")
+                    while not self._stop_event.is_set():
+                        self.env._run_coro(self.env.client.send_action({"horizontal": 0, "vertical": 0, "jump_parry": 0, "special": 0}))
+                        t_msg = self.env._run_coro(self.env.client.read_message()) or {}
+                        if t_msg.get("in_level", False):
+                            print("[Train] Бой обнаружен! Возобновляем обучение...")
+                            waiting_for_battle = False
+                            break
+                        time.sleep(0.25)
 
                 obs, info = self.env.reset()
                 self._current_level_mode = info.get("level_mode", "Level")
@@ -250,6 +262,9 @@ class AsyncRLRunner:
                     next_obs, reward, term, trunc, step_info = self.env.step(action)
                     done = term or trunc
                     self._current_level_mode = step_info.get("level_mode", self._current_level_mode)
+                    if step_info.get("manual_exit", False):
+                        waiting_for_battle = True
+                        break
 
                     self.buffer.add(
                         latest_rgb=step_info["latest_rgb"],

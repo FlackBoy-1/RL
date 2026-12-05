@@ -179,16 +179,19 @@ namespace CupheadRLBridge
                 RLState s = Plugin.State;
                 float bossPct = s.BossHpMax > 0f ? (s.BossHpCurrent / s.BossHpMax) * 100f : 0f;
 
+                bool isInLevel = Level.Current != null;
                 string res = string.Format(
                     CultureInfo.InvariantCulture,
-                    "{{\"type\":\"telemetry\",\"hero_hp\":{0},\"super_meter\":{1:F2},\"is_grounded\":{2},\"scene\":\"{3}\",\"level_mode\":\"{4}\",\"phase\":{5},\"boss_hp_percent\":{6:F3},\"boss_damage\":{7:F3},\"minion_damage\":{8:F3},\"damage_taken\":{9},\"parries\":{10},\"phase_change\":{11},\"episode_active\":{12},\"episode_done\":{13},\"episode_won\":{14}}}",
+                    "{{\"type\":\"telemetry\",\"hero_hp\":{0},\"super_meter\":{1:F2},\"is_grounded\":{2},\"scene\":\"{3}\",\"level_mode\":\"{4}\",\"phase\":{5},\"boss_hp_percent\":{6:F3},\"boss_damage\":{7:F3},\"minion_damage\":{8:F3},\"damage_taken\":{9},\"parries\":{10},\"phase_change\":{11},\"episode_active\":{12},\"episode_done\":{13},\"episode_won\":{14},\"manual_exit\":{15},\"in_level\":{16}}}",
                     s.PlayerHp, s.SuperMeter, s.IsGrounded ? "true" : "false",
                     s.SceneName, s.LevelMode, s.BossPhase, bossPct,
                     s.PendingBossDamage, s.PendingMinionDamage, s.PendingDamageTaken,
                     s.PendingParries, s.PendingPhaseChange ? "true" : "false",
                     s.EpisodeActive ? "true" : "false",
                     s.EpisodeDone ? "true" : "false",
-                    s.EpisodeWon ? "true" : "false"
+                    s.EpisodeWon ? "true" : "false",
+                    s.ManualExit ? "true" : "false",
+                    isInLevel ? "true" : "false"
                 );
 
                 // Сбрасываем накопленные за шаг события после чтения
@@ -342,16 +345,20 @@ namespace CupheadRLBridge
     {
         private static void Postfix(int actionId, ref float __result)
         {
-            if (Level.Current == null || !Level.Current.Started || Level.Current.Ending) return;
+            bool botControl = false;
             lock (Plugin.StateLock)
             {
-                if (Plugin.State.Mode != BridgeMode.TRAIN || !Plugin.State.EpisodeActive) return;
-                // В Cuphead actionId 0 = Move Horizontal, 1 = Move Vertical
-                if (actionId == 0 && Plugin.State.ActHorizontal != 0)
-                    __result = Plugin.State.ActHorizontal == 1 ? -1f : 1f;
-                else if (actionId == 1 && Plugin.State.ActVertical != 0)
-                    __result = Plugin.State.ActVertical == 1 ? 1f : -1f;
+                botControl = (Plugin.State.Mode == BridgeMode.TRAIN && Plugin.State.EpisodeActive);
+                if (botControl && Level.Current != null && Level.Current.Started && !Level.Current.Ending)
+                {
+                    if (actionId == 0) __result = Plugin.State.ActHorizontal == 1 ? -1f : (Plugin.State.ActHorizontal == 2 ? 1f : 0f);
+                    else if (actionId == 1) __result = Plugin.State.ActVertical == 1 ? 1f : (Plugin.State.ActVertical == 2 ? -1f : 0f);
+                    return;
+                }
             }
+            // Если игрок управляет сам, но окно Cuphead не в фокусе — обнуляем ввод клавиатуры
+            if (!Application.isFocused)
+                __result = 0f;
         }
     }
 
@@ -360,17 +367,21 @@ namespace CupheadRLBridge
     {
         private static void Postfix(int actionId, ref bool __result)
         {
-            if (Level.Current == null || !Level.Current.Started || Level.Current.Ending) return;
             lock (Plugin.StateLock)
             {
-                if (Plugin.State.Mode != BridgeMode.TRAIN || !Plugin.State.EpisodeActive) return;
-                // Стандартные Rewired ID в Cuphead: 2 = Jump, 3 = Shoot, 4 = Ex/Super, 6 = Lock, 7 = Dash
-                if (actionId == 2 && Plugin.State.ActJump) __result = true;
-                else if (actionId == 3) __result = true; // Always-on Fire в бою
-                else if (actionId == 4 && Plugin.State.ActSpecial == 3) __result = true;
-                else if (actionId == 6 && Plugin.State.ActSpecial == 2) __result = true;
-                else if (actionId == 7 && Plugin.State.ActSpecial == 1) __result = true;
+                bool botControl = (Plugin.State.Mode == BridgeMode.TRAIN && Plugin.State.EpisodeActive);
+                if (botControl && Level.Current != null && Level.Current.Started && !Level.Current.Ending)
+                {
+                    if (actionId == 2) __result = Plugin.State.ActJump;
+                    else if (actionId == 3) __result = true; // Always-on Fire в бою
+                    else if (actionId == 4) __result = (Plugin.State.ActSpecial == 3);
+                    else if (actionId == 6) __result = (Plugin.State.ActSpecial == 2);
+                    else if (actionId == 7) __result = (Plugin.State.ActSpecial == 1);
+                    return;
+                }
             }
+            if (!Application.isFocused)
+                __result = false;
         }
     }
 }

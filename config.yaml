@@ -95,7 +95,7 @@ hardware_guard:
   max_cpu_temp: 85  # °C -> reduce speed (-0.5x)
   time_scale_control:
     min_multiplier: 1.0
-    max_multiplier: 4.0
+    max_multiplier: 6.0
     step_increase: 0.25  # When safe
     step_decrease: 0.5  # When overheating or lag detected
   ram_thresholds:

@@ -130,7 +130,8 @@ namespace CupheadRLBridge
 
             // Левая верхняя инфо-плашка
             GUI.Box(new Rect(14, 14, 310, 112), GUIContent.none, _boxStyle);
-            GUI.Label(new Rect(24, 20, 290, 22), $"CUPHEAD RL [{mode}] | {speed:F1}x", _textStyle);
+            string lockTag = Plugin.State.SpeedLocked1x ? " [F8: 1x]" : " [F8: Auto]";
+            GUI.Label(new Rect(24, 20, 290, 22), $"CUPHEAD RL [{mode}] | {speed:F1}x{lockTag}", _textStyle);
             GUI.Label(new Rect(24, 42, 290, 22), $"Attempt #{attempt} | Time: {timer:F1}s | HP: {hp}", _textStyle);
             GUI.Label(new Rect(24, 64, 290, 22), $"Boss: {bossPct:F1}% | Phase {phase}/{phaseTotal}", _textStyle);
             GUI.Label(new Rect(24, 86, 290, 22), $"Reward: {reward:F2} (Best: {best:F2})", _textStyle);

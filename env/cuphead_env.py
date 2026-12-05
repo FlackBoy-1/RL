@@ -198,8 +198,9 @@ class CupheadEnv(gym.Env):
         self._current_level_mode = str(tel.get("level_mode", self._current_level_mode))
         reward = self.rewards.compute(tel)
 
-        terminated = bool(tel.get("episode_done", False))
-        won = bool(tel.get("episode_won", False))
+        manual_exit = bool(tel.get("manual_exit", False)) or (not bool(tel.get("in_level", True)) and not self.mock_mode)
+        terminated = bool(tel.get("episode_done", False)) or manual_exit
+        won = bool(tel.get("episode_won", False)) and not manual_exit
         truncated = (not terminated) and (self._step_count >= self.max_episode_steps)
 
         if terminated:
