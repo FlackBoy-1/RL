@@ -74,4 +74,38 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # Smoke-тест: проверка окружения и конфигурации
+    print("\n🔍 Запуск smoke-теста...")
+    
+    # Проверка PyTorch + CUDA
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            print("⚠️  CUDA не доступен! Требуется NVIDIA GPU для обучения.")
+            sys.exit(1)
+        print(f"✅ PyTorch {torch.__version__} + CUDA {torch.version.cuda}")
+    except ImportError:
+        print("❌ PyTorch не установлен! Установите: pip install torch torchvision torchaudio")
+        sys.exit(1)
+    
+    # Проверка загрузки конфигурации
+    config = load_config()
+    print(f"✅ Конфигурация загружена: {config['env']['screen_resolution']}")
+    
+    # Проверка гиперпараметров
+    assert config['model']['encoder']['feature_dim'] == 512, "Ошибка: feature_dim должен быть 512"
+    assert config['gru']['hidden_size'] == 256, "Ошибка: hidden_size GRU должен быть 256"
+    print("✅ Гиперпараметры валидны")
+    
+    # Проверка времени инференса (замер скорости)
+    tensor = torch.randn(1, 4, 256, 144, 4).half().cuda()
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    _ = tensor.sum()  # dummy operation
+    end.record()
+    torch.cuda.synchronize()
+    elapsed_ms = start.elapsed_time(end)
+    print(f"✅ Инференс (dummy): {elapsed_ms:.2f} мс")
+    
+    print("\n✨ Все проверки пройдены! Готов к работе.")

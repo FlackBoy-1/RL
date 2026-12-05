@@ -1,12 +1,8 @@
 # Cuphead RL Agent — Автономный Deep RL для обучения игры в Cuphead
 
-[![Python](https://img.shields.io/badge/python-3.8+-blue.svg)]()
-[![PyTorch](https://img.shields.io/badge/pytorch-2.0+-red.svg)]()
-[![License](https://img.shields.io/badge/license-MIT-yellow.svg)]()
-
----
-
-## 🎮 Концепция проекта
+[![Python](https://img.shields.io/badge/python-3.8+-blue.svg)](https://python.org)
+[![PyTorch](https://img.shields.io/badge/pytorch-2.0+-red.svg)](https://pytorch.org)
+[![License](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
 **Cuphead RL** — это автономный Off-Policy агент глубокого обучения с подкреплением (End-to-End Deep RL), который обучается играть в [Cuphead](https://store.steampowered.com/app/268200/Cuphead/) исключительно на основе визуального потока (RGB-пиксели) и базовых HUD-параметров персонажа.
 
@@ -105,10 +101,8 @@ git init
 python -m venv .venv
 .venv\Scripts\activate
 pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
-pip install gymnasium pygame simplejpeg pynvml psutil dearpygui sqlite3
+pip install gymnasium pygame simplejpeg pynvml psutil dearpygui pyyaml
 ```
-
-### 3. Сборка C#-мода (опционально, если есть .NET SDK)
 ```bash
 cd mod_bridge
 dotnet restore
@@ -127,7 +121,7 @@ python main.py eval --config config.yaml
 
 ### 6. Дистилляция финальной модели
 ```bash
-python main.py distill --expert_paths model_a.pt model_b.pt model_c.pt
+python main.py distill --expert-paths model_a.pt model_b.pt model_c.pt
 ```
 
 ---
