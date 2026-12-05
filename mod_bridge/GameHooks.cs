@@ -15,7 +15,6 @@ namespace CupheadRLBridge
                 Plugin.State.EpisodeWon = false;
                 Plugin.State.EpisodeActive = false;
                 Plugin.State.ManualExit = false;
-                Plugin.State.ManualExit = false;
                 Plugin.State.PlayerHp = 3;
                 Plugin.State.BossPhase = 1;
                 Plugin.State.EpisodeTimer = 0f;
@@ -31,13 +30,25 @@ namespace CupheadRLBridge
                 if (Plugin.State.Mode != BridgeMode.TRAIN) return false;
                 Plugin.State.EpisodeDone = false;
                 Plugin.State.EpisodeWon = false;
-                Plugin.State.EpisodeActive = false;
+                Plugin.State.ManualExit = false;
+                Plugin.State.PlayerHp = 3;
+                Plugin.State.BossPhase = 1;
                 Plugin.State.EpisodeTimer = 0f;
                 Plugin.State.AttemptCount++;
             }
             try
             {
                 Levels target = (Levels)Enum.Parse(typeof(Levels), bossName, true);
+                if (Level.Current != null && Level.Current.CurrentLevel == target && !Level.Current.Ending)
+                {
+                    AbstractPlayerController p1 = PlayerManager.GetPlayer(PlayerId.PlayerOne);
+                    if (p1 != null && p1.stats != null && p1.stats.Health >= 3 && (Level.Current.timeline == null || Level.Current.timeline.damage <= 1f))
+                    {
+                        lock (Plugin.StateLock) { Plugin.State.EpisodeActive = true; }
+                        return true;
+                    }
+                }
+                lock (Plugin.StateLock) { Plugin.State.EpisodeActive = false; }
                 SceneLoader.LoadLevel(target, SceneLoader.Transition.Fade, SceneLoader.Icon.None, null);
                 return true;
             }

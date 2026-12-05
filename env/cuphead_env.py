@@ -172,7 +172,7 @@ class CupheadEnv(gym.Env):
             if tel.get("episode_active", False) and not tel.get("episode_done", False):
                 break
             now = time.perf_counter()
-            if now - last_retry >= 3.5:
+            if now - last_retry >= 6.0:
                 _trigger_reload()
                 last_retry = now
             if now >= deadline:
