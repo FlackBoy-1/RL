@@ -13,6 +13,9 @@ namespace CupheadRLBridge
                 if (Plugin.State.Mode != BridgeMode.TRAIN) return;
                 Plugin.State.EpisodeDone = false;
                 Plugin.State.EpisodeWon = false;
+                Plugin.State.EpisodeActive = false;
+                Plugin.State.PlayerHp = 3;
+                Plugin.State.BossPhase = 1;
                 Plugin.State.EpisodeTimer = 0f;
                 Plugin.State.AttemptCount++;
             }
@@ -109,6 +112,12 @@ namespace CupheadRLBridge
                 {
                     Plugin.State.PendingDamageTaken += lost;
                     Plugin.State.PlayerHp = __instance.Health;
+                    if (__instance.Health <= 0)
+                    {
+                        Plugin.State.EpisodeDone = true;
+                        Plugin.State.EpisodeWon = false;
+                        Plugin.State.EpisodeActive = false;
+                    }
                 }
             }
         }
@@ -161,10 +170,12 @@ namespace CupheadRLBridge
                     Plugin.State.BossHpCurrent = Mathf.Max(0f, lvl.timeline.health - lvl.timeline.damage);
                 }
 
-                if (lvl.Started && (lvl.Ending || (stats != null && stats.Health <= 0)))
+                bool isDead = (stats != null && stats.Health <= 0);
+                if (lvl.Ending || (lvl.Started && isDead))
                 {
                     Plugin.State.EpisodeDone = true;
                     Plugin.State.EpisodeWon = Level.Won;
+                    Plugin.State.EpisodeActive = false;
                 }
             }
         }
