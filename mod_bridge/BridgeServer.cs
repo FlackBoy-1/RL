@@ -183,7 +183,7 @@ namespace CupheadRLBridge
                 bool isPaused = (PauseManager.state == PauseManager.State.Paused);
                 string res = string.Format(
                     CultureInfo.InvariantCulture,
-                    "{{\"type\":\"telemetry\",\"hero_hp\":{0},\"super_meter\":{1:F2},\"is_grounded\":{2},\"scene\":\"{3}\",\"level_mode\":\"{4}\",\"phase\":{5},\"boss_hp_percent\":{6:F3},\"boss_damage\":{7:F3},\"minion_damage\":{8:F3},\"damage_taken\":{9},\"parries\":{10},\"phase_change\":{11},\"episode_active\":{12},\"episode_done\":{13},\"episode_won\":{14},\"manual_exit\":{15},\"in_level\":{16},\"is_paused\":{17},\"actual_time_scale\":{18:F2}}}",
+                    "{{\"type\":\"telemetry\",\"hero_hp\":{0},\"super_meter\":{1:F2},\"is_grounded\":{2},\"scene\":\"{3}\",\"level_mode\":\"{4}\",\"phase\":{5},\"boss_hp_percent\":{6:F3},\"boss_damage\":{7:F3},\"minion_damage\":{8:F3},\"damage_taken\":{9},\"parries\":{10},\"phase_change\":{11},\"episode_active\":{12},\"episode_done\":{13},\"episode_won\":{14},\"manual_exit\":{15},\"in_level\":{16},\"is_paused\":{17},\"actual_time_scale\":{18:F2},\"attempt_id\":{19}}}",
                     s.PlayerHp, s.SuperMeter, s.IsGrounded ? "true" : "false",
                     s.SceneName, s.LevelMode, s.BossPhase, bossPct,
                     s.PendingBossDamage, s.PendingMinionDamage, s.PendingDamageTaken,
@@ -194,7 +194,8 @@ namespace CupheadRLBridge
                     s.ManualExit ? "true" : "false",
                     isInLevel ? "true" : "false",
                     isPaused ? "true" : "false",
-                    Time.timeScale
+                    Time.timeScale,
+                    s.AttemptCount
                 );
 
                 // Сбрасываем накопленные за шаг события после чтения
@@ -412,17 +413,14 @@ namespace CupheadRLBridge
         private static void Postfix(int actionId, ref bool __result)
         {
             if (PauseManager.state == PauseManager.State.Paused) return;
+            if (!Application.isFocused) { __result = false; return; }
+            if (actionId != 2 && actionId != 3 && actionId != 4 && actionId != 6 && actionId != 7) return;
             lock (Plugin.StateLock)
             {
                 bool botControl = (Plugin.State.Mode == BridgeMode.TRAIN && Plugin.State.EpisodeActive);
                 if (botControl && Level.Current != null && Level.Current.Started && !Level.Current.Ending)
-                {
                     __result = BotInputHelper.IsBotButtonHeld(actionId);
-                    return;
-                }
             }
-            if (!Application.isFocused)
-                __result = false;
         }
     }
 
@@ -432,17 +430,14 @@ namespace CupheadRLBridge
         private static void Postfix(int actionId, ref bool __result)
         {
             if (PauseManager.state == PauseManager.State.Paused) return;
+            if (!Application.isFocused) { __result = false; return; }
+            if (actionId != 2 && actionId != 3 && actionId != 4 && actionId != 6 && actionId != 7) return;
             lock (Plugin.StateLock)
             {
                 bool botControl = (Plugin.State.Mode == BridgeMode.TRAIN && Plugin.State.EpisodeActive);
                 if (botControl && Level.Current != null && Level.Current.Started && !Level.Current.Ending)
-                {
                     __result = BotInputHelper.IsBotButtonDown(actionId);
-                    return;
-                }
             }
-            if (!Application.isFocused)
-                __result = false;
         }
     }
 
@@ -452,17 +447,14 @@ namespace CupheadRLBridge
         private static void Postfix(int actionId, ref bool __result)
         {
             if (PauseManager.state == PauseManager.State.Paused) return;
+            if (!Application.isFocused) { __result = false; return; }
+            if (actionId != 2 && actionId != 3 && actionId != 4 && actionId != 6 && actionId != 7) return;
             lock (Plugin.StateLock)
             {
                 bool botControl = (Plugin.State.Mode == BridgeMode.TRAIN && Plugin.State.EpisodeActive);
                 if (botControl && Level.Current != null && Level.Current.Started && !Level.Current.Ending)
-                {
                     __result = !BotInputHelper.IsBotButtonHeld(actionId);
-                    return;
-                }
             }
-            if (!Application.isFocused)
-                __result = false;
         }
     }
 }

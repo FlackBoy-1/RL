@@ -181,6 +181,7 @@ class CupheadEnv(gym.Env):
                 break
             time.sleep(0.005)
         self._current_level_mode = str(tel.get("level_mode", "Level"))
+        self._start_attempt_id = int(tel.get("attempt_id", 0))
 
         if self.mock_mode or self.frame_provider is None:
             frames = np.zeros((12, 144, 256), dtype=np.uint8)
@@ -217,7 +218,8 @@ class CupheadEnv(gym.Env):
         reward = self.rewards.compute(tel)
 
         manual_exit = bool(tel.get("manual_exit", False)) or (not bool(tel.get("in_level", True)) and not self.mock_mode)
-        terminated = bool(tel.get("episode_done", False)) or manual_exit
+        attempt_changed = (not self.mock_mode) and (int(tel.get("attempt_id", self._start_attempt_id)) != self._start_attempt_id)
+        terminated = bool(tel.get("episode_done", False)) or manual_exit or attempt_changed
         won = bool(tel.get("episode_won", False)) and not manual_exit
         truncated = (not terminated) and (self._step_count >= self.max_episode_steps)
 

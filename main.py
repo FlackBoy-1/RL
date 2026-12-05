@@ -221,7 +221,7 @@ class AsyncRLRunner:
         started_msg = False
         while not self._stop_event.is_set():
             if len(self.buffer) < warmup_steps:
-                time.sleep(0.05)
+                time.sleep(0.03)
                 continue
             if not started_msg:
                 print(f"\n[Learner] Буфер прогрет ({len(self.buffer)} шагов)! Запускаю градиентное обучение на {self.trainer.device}...\n")
@@ -244,7 +244,8 @@ class AsyncRLRunner:
                 print(f"[Learner] Предупреждение шага обучения: {ex}")
                 time.sleep(0.1)
 
-            time.sleep(0.002)
+            # Пауза 25 мс освобождает GIL и GPU для мгновенного инференса Actor и рестартов
+            time.sleep(0.025)
 
     def run_train(self, max_episodes: int = 5000) -> None:
         warmup_steps = int(self.hot_cfg.get_nested("training", "warmup_steps") or 2000)
@@ -370,7 +371,7 @@ class AsyncRLRunner:
                         pass
 
                 # Пропускаем технические 1-шаговые обрывки перезагрузки сцены
-                if ep_steps < 5:
+                if ep_steps < 2:
                     continue
 
                 # Итоги эпизода
