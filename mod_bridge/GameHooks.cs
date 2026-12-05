@@ -21,7 +21,7 @@ namespace CupheadRLBridge
                 Plugin.State.AttemptCount++;
             }
             if (Level.Current != null)
-                SceneLoader.LoadLevel(Level.Current.CurrentLevel, SceneLoader.Transition.Immediate, SceneLoader.Icon.None, null);
+                SceneLoader.LoadLevel(Level.Current.CurrentLevel, SceneLoader.Transition.Fade, SceneLoader.Icon.None, null);
             else
                 SceneLoader.ReloadLevel();
         }
@@ -52,7 +52,7 @@ namespace CupheadRLBridge
                     }
                 }
                 lock (Plugin.StateLock) { Plugin.State.EpisodeActive = false; }
-                SceneLoader.LoadLevel(target, SceneLoader.Transition.Immediate, SceneLoader.Icon.None, null);
+                SceneLoader.LoadLevel(target, SceneLoader.Transition.Fade, SceneLoader.Icon.None, null);
                 return true;
             }
             catch (Exception ex)

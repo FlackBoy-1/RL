@@ -272,6 +272,23 @@ class AsyncRLRunner:
             f"Шагов в базе: {total_steps:,} | Warmup буфера: {warmup_steps} | Device={self.trainer.device}"
         )
 
+        if not self.dry_run:
+            import socket
+            def _is_game_listening() -> bool:
+                try:
+                    with socket.create_connection((self.env.host, self.env.port), timeout=0.3):
+                        return True
+                except OSError:
+                    return False
+
+            if not _is_game_listening():
+                print(f"[Train] Игра Cuphead.exe ещё не запущена (порт {self.env.port} закрыт). Запустите игру — жду подключения...")
+                while not self._stop_event.is_set() and not _is_game_listening():
+                    time.sleep(0.5)
+                if self._stop_event.is_set():
+                    return
+                print("[Train] Игра обнаружена! Подключаюсь к BridgeServer...")
+
         try:
             waiting_for_battle = False
             for ep in range(start_ep + 1, start_ep + max_episodes + 1):
