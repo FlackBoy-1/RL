@@ -20,7 +20,10 @@ namespace CupheadRLBridge
                 Plugin.State.EpisodeTimer = 0f;
                 Plugin.State.AttemptCount++;
             }
-            SceneLoader.ReloadLevel();
+            if (Level.Current != null)
+                SceneLoader.LoadLevel(Level.Current.CurrentLevel, SceneLoader.Transition.Immediate, SceneLoader.Icon.None, null);
+            else
+                SceneLoader.ReloadLevel();
         }
 
         public static bool TeleportToBoss(string bossName)
@@ -49,7 +52,7 @@ namespace CupheadRLBridge
                     }
                 }
                 lock (Plugin.StateLock) { Plugin.State.EpisodeActive = false; }
-                SceneLoader.LoadLevel(target, SceneLoader.Transition.Fade, SceneLoader.Icon.None, null);
+                SceneLoader.LoadLevel(target, SceneLoader.Transition.Immediate, SceneLoader.Icon.None, null);
                 return true;
             }
             catch (Exception ex)

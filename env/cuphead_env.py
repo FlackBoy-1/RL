@@ -179,7 +179,7 @@ class CupheadEnv(gym.Env):
                 last_retry = now
             if now >= deadline:
                 break
-            time.sleep(0.05)
+            time.sleep(0.005)
         self._current_level_mode = str(tel.get("level_mode", "Level"))
 
         if self.mock_mode or self.frame_provider is None:
