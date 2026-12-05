@@ -154,10 +154,20 @@ class CupheadEnv(gym.Env):
                 self._run_coro(self.client.reset())
                 self._run_coro(self.client.read_message())
 
-        # Делаем нейтральный шаг для синхронизации начальной телеметрии
+        # Ждём завершения загрузки уровня Unity (пока episode_active=True и episode_done=False)
         neutral = {"horizontal": 0, "vertical": 0, "jump_parry": 0, "special": 0}
-        self._run_coro(self.client.send_action(neutral))
-        tel = self._run_coro(self.client.read_message()) or {}
+        tel: Dict[str, Any] = {}
+        deadline = time.perf_counter() + 10.0
+        while True:
+            self._run_coro(self.client.send_action(neutral))
+            tel = self._run_coro(self.client.read_message()) or {}
+            if self.mock_mode:
+                break
+            if tel.get("episode_active", False) and not tel.get("episode_done", False):
+                break
+            if time.perf_counter() >= deadline:
+                break
+            time.sleep(0.05)
         self._current_level_mode = str(tel.get("level_mode", "Level"))
 
         if self.mock_mode or self.frame_provider is None:

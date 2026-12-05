@@ -24,6 +24,11 @@ namespace CupheadRLBridge
             lock (Plugin.StateLock)
             {
                 if (Plugin.State.Mode != BridgeMode.TRAIN) return false;
+                Plugin.State.EpisodeDone = false;
+                Plugin.State.EpisodeWon = false;
+                Plugin.State.EpisodeActive = false;
+                Plugin.State.EpisodeTimer = 0f;
+                Plugin.State.AttemptCount++;
             }
             try
             {
@@ -127,7 +132,14 @@ namespace CupheadRLBridge
         private static void Postfix(LevelPlayerMotor __instance)
         {
             Level lvl = Level.Current;
-            if (lvl == null) return;
+            if (lvl == null)
+            {
+                lock (Plugin.StateLock)
+                {
+                    Plugin.State.EpisodeActive = false;
+                }
+                return;
+            }
 
             PlayerStatsManager stats = __instance.player != null ? __instance.player.stats : null;
             lock (Plugin.StateLock)
@@ -149,7 +161,7 @@ namespace CupheadRLBridge
                     Plugin.State.BossHpCurrent = Mathf.Max(0f, lvl.timeline.health - lvl.timeline.damage);
                 }
 
-                if (lvl.Ending || (stats != null && stats.Health <= 0))
+                if (lvl.Started && (lvl.Ending || (stats != null && stats.Health <= 0)))
                 {
                     Plugin.State.EpisodeDone = true;
                     Plugin.State.EpisodeWon = Level.Won;

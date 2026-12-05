@@ -92,6 +92,18 @@ namespace CupheadRLBridge
             {
                 Plugin.Log.LogInfo("Клиент отключился: " + ex.Message);
             }
+            finally
+            {
+                lock (Plugin.StateLock)
+                {
+                    Plugin.State.EpisodeActive = false;
+                    Plugin.State.ActHorizontal = 0;
+                    Plugin.State.ActVertical = 0;
+                    Plugin.State.ActJump = false;
+                    Plugin.State.ActSpecial = 0;
+                    Plugin.State.TargetTimeScale = 1.0f;
+                }
+            }
         }
 
         private static bool ReadExact(NetworkStream stream, byte[] buf, int count)
@@ -130,6 +142,12 @@ namespace CupheadRLBridge
 
             if (msgType == "reset")
             {
+                lock (Plugin.StateLock)
+                {
+                    Plugin.State.EpisodeDone = false;
+                    Plugin.State.EpisodeWon = false;
+                    Plugin.State.EpisodeActive = false;
+                }
                 MainThreadDispatcher.Enqueue(() => GameControl.RestartEpisode());
                 return "{\"type\":\"ack\",\"cmd\":\"reset\",\"ok\":true}";
             }
@@ -324,6 +342,7 @@ namespace CupheadRLBridge
     {
         private static void Postfix(int actionId, ref float __result)
         {
+            if (Level.Current == null || !Level.Current.Started || Level.Current.Ending) return;
             lock (Plugin.StateLock)
             {
                 if (Plugin.State.Mode != BridgeMode.TRAIN || !Plugin.State.EpisodeActive) return;
@@ -341,6 +360,7 @@ namespace CupheadRLBridge
     {
         private static void Postfix(int actionId, ref bool __result)
         {
+            if (Level.Current == null || !Level.Current.Started || Level.Current.Ending) return;
             lock (Plugin.StateLock)
             {
                 if (Plugin.State.Mode != BridgeMode.TRAIN || !Plugin.State.EpisodeActive) return;
