@@ -366,6 +366,46 @@ namespace CupheadRLBridge
         }
     }
 
+    public static class BotInputHelper
+    {
+        private static readonly System.Collections.Generic.Dictionary<int, int> _lastDownFrame = new System.Collections.Generic.Dictionary<int, int>();
+        private static readonly System.Collections.Generic.Dictionary<int, bool> _prevHeld = new System.Collections.Generic.Dictionary<int, bool>();
+
+        public static bool IsBotButtonHeld(int actionId)
+        {
+            if (actionId == 2) return Plugin.State.ActJump;
+            if (actionId == 3) return true; // Always-on Fire в бою
+            if (actionId == 4) return Plugin.State.ActSpecial == 3;
+            if (actionId == 6) return Plugin.State.ActSpecial == 2;
+            if (actionId == 7) return Plugin.State.ActSpecial == 1;
+            return false;
+        }
+
+        public static bool IsBotButtonDown(int actionId)
+        {
+            bool held = IsBotButtonHeld(actionId);
+            bool prev = false;
+            _prevHeld.TryGetValue(actionId, out prev);
+
+            int curFrame = Time.frameCount;
+            int triggeredFrame = -1;
+            _lastDownFrame.TryGetValue(actionId, out triggeredFrame);
+
+            if (held && !prev)
+            {
+                _prevHeld[actionId] = true;
+                _lastDownFrame[actionId] = curFrame;
+                return true;
+            }
+            if (!held)
+            {
+                _prevHeld[actionId] = false;
+            }
+            // Если GetButtonDown вызывается несколько раз в одном кадре Unity — возвращаем true весь этот кадр
+            return held && triggeredFrame == curFrame;
+        }
+    }
+
     [HarmonyPatch(typeof(Player), "GetButton", new Type[] { typeof(int) })]
     public static class Patch_Rewired_GetButton
     {
@@ -377,11 +417,7 @@ namespace CupheadRLBridge
                 bool botControl = (Plugin.State.Mode == BridgeMode.TRAIN && Plugin.State.EpisodeActive);
                 if (botControl && Level.Current != null && Level.Current.Started && !Level.Current.Ending)
                 {
-                    if (actionId == 2) __result = Plugin.State.ActJump;
-                    else if (actionId == 3) __result = true; // Always-on Fire в бою
-                    else if (actionId == 4) __result = (Plugin.State.ActSpecial == 3);
-                    else if (actionId == 6) __result = (Plugin.State.ActSpecial == 2);
-                    else if (actionId == 7) __result = (Plugin.State.ActSpecial == 1);
+                    __result = BotInputHelper.IsBotButtonHeld(actionId);
                     return;
                 }
             }
@@ -393,8 +429,18 @@ namespace CupheadRLBridge
     [HarmonyPatch(typeof(Player), "GetButtonDown", new Type[] { typeof(int) })]
     public static class Patch_Rewired_GetButtonDown
     {
-        private static void Postfix(ref bool __result)
+        private static void Postfix(int actionId, ref bool __result)
         {
+            if (PauseManager.state == PauseManager.State.Paused) return;
+            lock (Plugin.StateLock)
+            {
+                bool botControl = (Plugin.State.Mode == BridgeMode.TRAIN && Plugin.State.EpisodeActive);
+                if (botControl && Level.Current != null && Level.Current.Started && !Level.Current.Ending)
+                {
+                    __result = BotInputHelper.IsBotButtonDown(actionId);
+                    return;
+                }
+            }
             if (!Application.isFocused)
                 __result = false;
         }
@@ -403,8 +449,18 @@ namespace CupheadRLBridge
     [HarmonyPatch(typeof(Player), "GetButtonUp", new Type[] { typeof(int) })]
     public static class Patch_Rewired_GetButtonUp
     {
-        private static void Postfix(ref bool __result)
+        private static void Postfix(int actionId, ref bool __result)
         {
+            if (PauseManager.state == PauseManager.State.Paused) return;
+            lock (Plugin.StateLock)
+            {
+                bool botControl = (Plugin.State.Mode == BridgeMode.TRAIN && Plugin.State.EpisodeActive);
+                if (botControl && Level.Current != null && Level.Current.Started && !Level.Current.Ending)
+                {
+                    __result = !BotInputHelper.IsBotButtonHeld(actionId);
+                    return;
+                }
+            }
             if (!Application.isFocused)
                 __result = false;
         }

@@ -50,7 +50,7 @@ training:
   alpha: 0.2  # Target entropy coefficient (auto-tuned per lever)
   batch_size: 64
   update_freq: 1  # Steps between critic updates
-  warmup_steps: 7500  # First N steps to fill buffer without updating weights
+  warmup_steps: 4000  # First N steps to fill buffer without updating weights
 
 # === ACTION SPACE (FACTORIZED LEVERS) ===
 actions:

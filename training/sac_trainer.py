@@ -118,6 +118,42 @@ class RecurrentSACTrainer:
         self.scaler = torch.amp.GradScaler("cuda", enabled=(self.device.type == "cuda"))
         self.update_steps = 0
         self._cnn_frozen = False
+        if self.device.type == "cuda":
+            self._warmup_cuda_kernels()
+
+    def _warmup_cuda_kernels(self) -> None:
+        """Одноразовый прогрев ядер cuDNN при запуске, чтобы не было фриза посреди игры."""
+        enc_st = copy.deepcopy(self.encoder.state_dict())
+        act_st = copy.deepcopy(self.actor.state_dict())
+        crt_st = copy.deepcopy(self.critic.state_dict())
+        t_enc_st = copy.deepcopy(self.target_encoder.state_dict())
+        t_crt_st = copy.deepcopy(self.target_critic.state_dict())
+
+        dummy_batch = {
+            "frames": np.zeros((2, 12, 12, 144, 256), dtype=np.uint8),
+            "next_frames": np.zeros((2, 12, 12, 144, 256), dtype=np.uint8),
+            "hud": np.zeros((2, 12, 3), dtype=np.float32),
+            "next_hud": np.zeros((2, 12, 3), dtype=np.float32),
+            "actions": np.zeros((2, 12, 4), dtype=np.int64),
+            "rewards": np.zeros((2, 12, 1), dtype=np.float32),
+            "dones": np.zeros((2, 12, 1), dtype=np.float32),
+        }
+        self.update(dummy_batch, level_mode="Level")
+        torch.cuda.synchronize()
+
+        # Возвращаем чистые исходные веса и PopArt-статистики
+        self.encoder.load_state_dict(enc_st)
+        self.actor.load_state_dict(act_st)
+        self.critic.load_state_dict(crt_st)
+        self.target_encoder.load_state_dict(t_enc_st)
+        self.target_critic.load_state_dict(t_crt_st)
+        with torch.no_grad():
+            self.log_alpha.fill_(math.log(self.init_alpha))
+            for head in (self.critic.q1_head, self.critic.q2_head, self.target_critic.q1_head, self.target_critic.q2_head):
+                head.mu.zero_()
+                head.nu.fill_(1.0)
+                head.sigma.fill_(1.0)
+        self.update_steps = 0
 
     def _load_config(self) -> None:
         raw: Dict[str, Any] = {}
