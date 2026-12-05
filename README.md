@@ -103,6 +103,8 @@ python -m venv .venv
 pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
 pip install gymnasium pygame simplejpeg pynvml psutil dearpygui pyyaml
 ```
+
+### 3. Сборка C#-мода (если требуется)
 ```bash
 cd mod_bridge
 dotnet restore
