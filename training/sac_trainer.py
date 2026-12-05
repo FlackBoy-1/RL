@@ -10,6 +10,7 @@ training/sac_trainer.py — Алгоритм обучения Recurrent Multi-Di
 
 import copy
 import math
+
 from pathlib import Path
 import sys
 import time
@@ -45,9 +46,9 @@ class GPUAugmenter(nn.Module):
         для сохранения временной согласованности GRU.
         """
         if frames.dtype == torch.uint8:
-            x = frames.float().div_(255.0)
+            x = frames.to(dtype=torch.float16 if frames.is_cuda else torch.float32).div_(255.0)
         else:
-            x = frames.clone()
+            x = frames
 
         b, t, c, h, w = x.shape
         device = x.device

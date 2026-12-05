@@ -48,9 +48,11 @@ training:
   gamma: 0.99
   tau: 0.005
   alpha: 0.2  # Target entropy coefficient (auto-tuned per lever)
-  batch_size: 64
+  batch_size: 16
+  seq_len: 20
+  burn_in_steps: 4
   update_freq: 1  # Steps between critic updates
-  warmup_steps: 4000  # First N steps to fill buffer without updating weights
+  warmup_steps: 1200  # First N steps to fill buffer without updating weights
 
 # === ACTION SPACE (FACTORIZED LEVERS) ===
 actions:
@@ -75,9 +77,9 @@ actions:
 buffer:
   type: "Prioritized Sequence Replay Buffer"
   max_size: 200000  # Unique compressed frames via JPEG (~1.8GB RAM total)
-  sequence_length: 24  # Burn-in (8 steps @ hidden_state=0) + Learning (16 steps)
-  jpeg_quality: 75  # Compression on-the-fly via simplejpeg
-  burn_in_steps: 8  # Strictly from zero hidden_state
+  sequence_length: 20  # Burn-in (4 steps @ hidden_state=0) + Learning (16 steps)
+  jpeg_quality: 85  # Compression on-the-fly via simplejpeg
+  burn_in_steps: 4  # Strictly from zero hidden_state
 
 # === CHECKPOINT STRATEGY ("STAR") ===
 checkpoints:
