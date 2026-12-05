@@ -352,6 +352,10 @@ class AsyncRLRunner:
                     if self.hot_cfg.reload():
                         pass
 
+                # Пропускаем технические 1-шаговые обрывки перезагрузки сцены
+                if ep_steps < 5:
+                    continue
+
                 # Итоги эпизода
                 won = bool(step_info.get("episode_won", False))
                 wr = float(step_info.get("winrate", 0.0))
@@ -401,6 +405,12 @@ class AsyncRLRunner:
                     f"Rew: {ep_rew:6.2f} | Lat(p95): {p95:4.1f}ms | RAM: {ram_st['compressed_mb']:.1f}MB ({ram_st['compression_ratio']}x) | "
                     f"Speed: {last_applied_ts:.1f}x{save_str}"
                 )
+                if ep % 10 == 0 and lm:
+                    print(
+                        f"   [Diag] Буфер в ОЗУ: {int(ram_st['size']):,} шагов | Обновлений GPU: {int(lm.get('update_steps', 0)):,} | "
+                        f"Возраст батча: ~{int(lm.get('avg_age_steps', 0)):,} шагов назад | "
+                        f"Боевых примеров в батче: {lm.get('combat_share_pct', 0.0):.0f}% | MeanRew: {lm.get('batch_mean_rew', 0.0):+.3f}"
+                    )
         except KeyboardInterrupt:
             print("\n[Train] Остановка пользователем (Ctrl+C)...")
         finally:

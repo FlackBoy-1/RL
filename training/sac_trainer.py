@@ -352,6 +352,10 @@ class RecurrentSACTrainer:
             "alpha": float(self.alpha.item()),
             "entropy": float(ent_pi.mean().item()),
             "popart_sigma": float(self.critic.q1_head.sigma.item()),
+            "update_steps": float(self.update_steps),
+            "avg_age_steps": float(batch["avg_age_steps"]) if "avg_age_steps" in batch else 0.0,
+            "combat_share_pct": float(batch["combat_share_pct"]) if "combat_share_pct" in batch else 0.0,
+            "batch_mean_rew": float(rew_train.mean().item()),
         }
     @torch.no_grad()
     def _soft_update(self, src: nn.Module, dst: nn.Module) -> None:

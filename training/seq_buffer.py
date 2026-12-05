@@ -170,18 +170,42 @@ class SequenceReplayBuffer:
             if self._size < self.seq_len + self.stack_size + 2:
                 raise RuntimeError(f"Недостаточно шагов в буфере для сэмплирования: {self._size}")
 
-            max_tries = batch_size * 40
+            combat_starts: list[int] = []
+            any_starts: list[int] = []
+            max_tries = batch_size * 80
+
             for _ in range(max_tries):
                 cand = int(self._rng.integers(self.stack_size, self._size - self.seq_len - 1))
-                if self._is_valid_start(cand):
-                    valid_starts.append(cand)
-                    if len(valid_starts) >= batch_size:
-                        break
+                if not self._is_valid_start(cand):
+                    continue
+                any_starts.append(cand)
+                # Проверяем, был ли в этом отрезке позитивный боевой опыт (награда > 0.02)
+                seg_rew = 0.0
+                for off in range(self.seq_len):
+                    seg_rew += float(self._rewards[(cand + off) % self._size])
+                if seg_rew > 0.02:
+                    combat_starts.append(cand)
+                if len(combat_starts) >= batch_size // 2 and len(any_starts) >= batch_size:
+                    break
 
-            if not valid_starts:
+            if not any_starts:
                 raise RuntimeError("Не удалось найти непрерывную последовательность без разрыва эпизода.")
+
+            # 50% батча — из удачных боевых отрезков, 50% — из всего буфера
+            target_combat = batch_size // 2
+            chosen_combat = combat_starts[:target_combat]
+            valid_starts.extend(chosen_combat)
+            for c in any_starts:
+                if len(valid_starts) >= batch_size:
+                    break
+                valid_starts.append(c)
             while len(valid_starts) < batch_size:
-                valid_starts.append(valid_starts[len(valid_starts) % len(valid_starts)])
+                valid_starts.append(any_starts[len(valid_starts) % len(any_starts)])
+
+            # Считаем средний возраст (насколько шагов назад от текущего _ptr лежат выбранные кадры)
+            ages = [((self._ptr - s) % self._size) for s in valid_starts]
+            avg_age_steps = float(sum(ages) / len(ages))
+            combat_share_pct = (len(chosen_combat) / max(1, len(valid_starts))) * 100.0
 
             # Копируем ссылки на JPEG-байты и метаданные под блокировкой, декодируем уже без блокировки
             needed_indices: set[int] = set()
@@ -248,6 +272,9 @@ class SequenceReplayBuffer:
             "actions": act_out,
             "rewards": rew_out,
             "dones": done_out,
+            "avg_age_steps": np.array(avg_age_steps, dtype=np.float32),
+            "combat_share_pct": np.array(combat_share_pct, dtype=np.float32),
+
         }
 
 
