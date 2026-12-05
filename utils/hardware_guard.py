@@ -86,7 +86,8 @@ class HardwareGuard:
 
         self.ts_cfg: Dict[str, Any] = hw.get("time_scale_control", {})
         self.min_multiplier: float = float(self.ts_cfg.get("min_multiplier", 1.0))
-        self.max_multiplier: float = float(self.ts_cfg.get("max_multiplier", 4.0))
+        self.max_multiplier: float = float(self.ts_cfg.get("max_multiplier", 8.0))
+        self.max_step_latency_ms: float = float(self.ts_cfg.get("max_step_latency_ms", 5.0))
         self.step_increase: float = float(self.ts_cfg.get("step_increase", 0.25))
         self.step_decrease: float = float(self.ts_cfg.get("step_decrease", 0.5))
 
@@ -175,6 +176,7 @@ class HardwareGuard:
         free_ram_mb: Optional[int],
         used_vram_mb: Optional[int] = None,
         total_vram_mb: Optional[int] = None,
+        step_latency_ms: Optional[float] = None,
     ) -> GuardAction:
         """Расчёт реакции на переданные телеметрические показатели."""
         reasons: list[str] = []
@@ -222,9 +224,9 @@ class HardwareGuard:
         elif temp_high:
             self._time_scale = self.min_multiplier
             reasons.append(f"TEMP HIGH -> min time_scale (GPU={gpu_temp}°C)")
-        elif temp_warm:
+        elif temp_warm or (step_latency_ms is not None and step_latency_ms > self.max_step_latency_ms):
             self._time_scale = max(self.min_multiplier, self._time_scale - self.step_decrease)
-            reasons.append(f"TEMP WARM -> -step (GPU={gpu_temp}°C)")
+            reasons.append(f"THROTTLE -> -step (GPU={gpu_temp}°C, Lat={step_latency_ms}ms)")
         else:
             if ram_level != "red":
                 if self._paused:
@@ -255,7 +257,7 @@ class HardwareGuard:
         self._last_action = action
         return action
 
-    def check(self, force: bool = False) -> GuardAction:
+    def check(self, force: bool = False, step_latency_ms: Optional[float] = None) -> GuardAction:
         """Основной вызов из цикла обучения (опрашивает датчики не чаще check_interval)."""
         now = time.monotonic()
         if not force and self._last_action is not None and (now - self._last_check_time) < self.check_interval:
@@ -265,7 +267,7 @@ class HardwareGuard:
         gpu_temp, used_vram, total_vram = self.get_gpu_metrics()
         cpu_temp = self.get_cpu_temp()
         free_ram = self.get_free_ram_mb()
-        return self.evaluate(gpu_temp, cpu_temp, free_ram, used_vram, total_vram)
+        return self.evaluate(gpu_temp, cpu_temp, free_ram, used_vram, total_vram, step_latency_ms)
 
     def shutdown(self) -> None:
         if NVML_AVAILABLE and self._gpu_handle is not None:
@@ -291,10 +293,10 @@ if __name__ == "__main__":
     print(f"Реальные датчики -> GPU: {real.gpu_temp}°C | VRAM: {real.used_vram_mb}/{real.total_vram_mb} MB | Free RAM: {real.free_ram_mb} MB | time_scale: {real.time_scale}x")
 
     act = guard.evaluate(gpu_temp=60.0, cpu_temp=55.0, free_ram_mb=8000)
-    assert act.time_scale == 4.0 and not act.paused and act.ram_level == "normal"
+    assert act.time_scale == guard.max_multiplier and not act.paused and act.ram_level == "normal"
 
     act = guard.evaluate(gpu_temp=73.0, cpu_temp=60.0, free_ram_mb=8000)
-    assert act.time_scale == 3.5 and not act.paused
+    assert act.time_scale == (guard.max_multiplier - guard.step_decrease) and not act.paused
 
     act = guard.evaluate(gpu_temp=81.0, cpu_temp=65.0, free_ram_mb=8000)
     assert act.time_scale == 1.0 and not act.paused

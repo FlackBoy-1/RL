@@ -241,7 +241,8 @@ class AsyncRLRunner:
                         self.trainer.set_cnn_frozen(total_steps < self.freeze_cnn_steps)
 
                     # Проверка аппаратных лимитов (температура GPU и RAM)
-                    hw = self.guard.check()
+                    cur_p95 = float(np.percentile(recent_latencies, 95)) if len(recent_latencies) >= 10 else 0.0
+                    hw = self.guard.check(step_latency_ms=cur_p95)
                     self._batch_scale = hw.batch_scale
                     self.buffer.allow_growth = hw.ram_level == "normal"
 
