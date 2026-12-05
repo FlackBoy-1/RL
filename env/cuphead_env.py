@@ -205,6 +205,7 @@ class CupheadEnv(gym.Env):
         self._step_count += 1
 
         cmd = self.actuator.step(action, level_mode=self._current_level_mode)
+        cmd["ep_reward"] = round(float(self.rewards.episode_reward), 2)
         neutral = {"horizontal": 0, "vertical": 0, "jump_parry": 0, "special": 0}
         while True:
             self._run_coro(self.client.send_action(cmd))
