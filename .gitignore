@@ -9,7 +9,7 @@
 
 # Виртуальное окружение Python
 .venv/
-env/
+venv/
 
 # Кэш Python
 __pycache__/
