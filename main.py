@@ -184,9 +184,9 @@ class AsyncRLRunner:
             self._ckpt_meta = self.trainer.load_checkpoint(checkpoint)
             print(f"[Init] Загружен чекпоинт {checkpoint} | meta={self._ckpt_meta}")
 
-        buf_cap = int(self.hot_cfg.get_nested("replay_buffer", "capacity") or 180_000)
-        seq_len = int(self.hot_cfg.get_nested("training", "seq_len") or 24)
-        jpeg_q = int(self.hot_cfg.get_nested("replay_buffer", "jpeg_quality") or 85)
+        buf_cap = int(self.hot_cfg.get_nested("buffer", "max_size") or 180_000)
+        seq_len = int(self.hot_cfg.get_nested("training", "seq_len") or 20)
+        jpeg_q = int(self.hot_cfg.get_nested("buffer", "jpeg_quality") or 85)
 
         self.buffer = SequenceReplayBuffer(capacity=buf_cap, seq_len=seq_len, jpeg_quality=jpeg_q)
         self.ckpt_mgr = SmartCheckpointManager("checkpoints")
@@ -217,6 +217,7 @@ class AsyncRLRunner:
 
     def _learner_worker(self, warmup_steps: int, batch_size: int) -> None:
         """Фоновый поток обучения нейросети на RTX 3050."""
+        import torch
         started_msg = False
         while not self._stop_event.is_set():
             if len(self.buffer) < warmup_steps:
@@ -229,14 +230,20 @@ class AsyncRLRunner:
             eff_batch = max(4, int(batch_size * self._batch_scale))
             try:
                 batch = self.buffer.sample(batch_size=eff_batch)
+                with self._gpu_lock:
+                    self._last_learner_metrics = self.trainer.update(batch, level_mode=self._current_level_mode)
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                self._batch_scale = max(0.25, self._batch_scale * 0.5)
+                print("[Learner] Внимание: нехватка VRAM -> уменьшаю батч в 2 раза и чищу кэш CUDA.")
+                time.sleep(0.2)
             except RuntimeError:
                 time.sleep(0.02)
                 continue
+            except Exception as ex:
+                print(f"[Learner] Предупреждение шага обучения: {ex}")
+                time.sleep(0.1)
 
-            with self._gpu_lock:
-                self._last_learner_metrics = self.trainer.update(batch, level_mode=self._current_level_mode)
-
-            # Небольшая пауза, чтобы не голодал инференс потока Actor
             time.sleep(0.002)
 
     def run_train(self, max_episodes: int = 5000) -> None:

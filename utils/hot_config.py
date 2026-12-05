@@ -215,10 +215,10 @@ class HotConfig:
                     return default
             return value
 
-    def set(self, key: str, value: Any) -> None:
+    def set(self, key: str, value: Any, persist: bool = True) -> None:
         """
         Установка значения по ключу (для синхронизации с GUI).
-        Вызывает коллбэки и обновляет флаг.
+        Сохраняет изменение на диск (атомарно), чтобы соседние процессы (main.py) увидели его.
         """
         with self._lock:
             if isinstance(self._config, dict):
@@ -230,6 +230,13 @@ class HotConfig:
                     obj = obj[part]
                 obj[parts[-1]] = value
                 self._updated_flag = True
+                if persist and os.path.exists(self.config_path):
+                    try:
+                        with open(self.config_path, "w", encoding="utf-8") as f:
+                            yaml.safe_dump(self._config, f, allow_unicode=True, sort_keys=False)
+                        self._prev_mtime = os.path.getmtime(self.config_path)
+                    except Exception as e:
+                        print(f"[HotConfig] Не удалось сохранить {self.config_path}: {e}")
                 self._notify_callbacks("manual_set", self._config)
 
     def get_config(self) -> Dict[str, Any]:

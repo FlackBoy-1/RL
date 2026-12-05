@@ -85,9 +85,11 @@ class CupheadEnv(gym.Env):
                 raw = yaml.safe_load(f) or {}
 
         env_cfg = raw.get("env", {})
+        act_cfg = raw.get("actions", {}).get("sticky_actions", {})
         self.host: str = str(env_cfg.get("bridge_host", "127.0.0.1"))
         self.port: int = int(env_cfg.get("bridge_port", 5000))
-        self.sticky_prob: float = float(env_cfg.get("sticky_action_prob", 0.06))
+        sticky_enabled = bool(act_cfg.get("enabled", True))
+        self.sticky_prob: float = float(act_cfg.get("horizontal_probability", 0.06)) if sticky_enabled else 0.0
         self.max_episode_steps: int = int(env_cfg.get("max_episode_steps", 5400))
         self.step_interval_sec: float = 1.0 / float(env_cfg.get("target_step_hz", 30.0))
 
@@ -235,6 +237,7 @@ class CupheadEnv(gym.Env):
             "telemetry": tel,
             "level_mode": self._current_level_mode,
             "episode_won": won,
+            "manual_exit": manual_exit,
             "winrate": self.rewards.winrate,
             "episode_reward": self.rewards.episode_reward,
             "boss_hp_percent": float(tel.get("boss_hp_percent", 0.0)),

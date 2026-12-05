@@ -28,31 +28,39 @@ model:
 
 # === REWARD ENGINE ===
 rewards:
-  boss_damage: 1.0  # Proportional to current phase HP (includes EX/Super)
-  minion_damage: 0.25  # Diminishing return on consecutive kills
-  parry_bonus: 1.5  # One-time bonus on successful parry
+  boss_damage_scale: 0.05       # 0.05 за 1 HP урона боссу
+  minion_damage_scale: 0.012    # Базовая награда за урон по миньонам
+  minion_decay: 0.85            # Затухание при непрерывном фарме миньонов
+  phase_transition_bonus: 5.0   # Веховый бонус за смену фазы босса
+  parry_bonus: 1.5              # Бонус за успешное парирование
+  win_bonus: 20.0               # Бонус за полную победу над боссом
   hp_penalties:
-    -3rd_hp: -3.0
-    -2nd_hp: -5.0
+    lost_3rd: -3.0
+    lost_2nd: -5.0
     death: -15.0
-  vertical_penalty: true  # Soft penalty for being in bottom 15% without ground support
   time_penalty:
-    enabled: false  # Disabled during winrate < 50% (learning phase)
-    value: -0.01  # Activated when winrate >= 50% (optimization phase)
+    winrate_threshold: 0.50     # Включается при достижении 50% побед
+    penalty_per_step: -0.01
 
 # === TRAINING HYPERPARAMETERS ===
 training:
   algorithm: "Recurrent Multi-Discrete SAC"
+  lr_encoder: 1.5e-4
   lr_actor: 3e-4
   lr_critic: 3e-4
+  lr_alpha: 3e-4
   gamma: 0.99
   tau: 0.005
-  alpha: 0.2  # Target entropy coefficient (auto-tuned per lever)
+  init_alpha: 0.15
+  target_entropy_ratio: 0.45
   batch_size: 16
   seq_len: 20
   burn_in_steps: 4
-  update_freq: 1  # Steps between critic updates
-  warmup_steps: 1200  # First N steps to fill buffer without updating weights
+  inverse_dynamics_weight: 0.15
+  popart_beta: 3e-4
+  grad_clip: 1.0
+  update_freq: 1
+  warmup_steps: 1200
 
 # === ACTION SPACE (FACTORIZED LEVERS) ===
 actions:
@@ -76,7 +84,7 @@ actions:
 # === BUFFER & MEMORY MANAGEMENT ===
 buffer:
   type: "Prioritized Sequence Replay Buffer"
-  max_size: 200000  # Unique compressed frames via JPEG (~1.8GB RAM total)
+  max_size: 180000  # Unique compressed frames via JPEG (~1.8GB RAM total)
   sequence_length: 20  # Burn-in (4 steps @ hidden_state=0) + Learning (16 steps)
   jpeg_quality: 85  # Compression on-the-fly via simplejpeg
   burn_in_steps: 4  # Strictly from zero hidden_state
