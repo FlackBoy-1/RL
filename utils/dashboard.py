@@ -106,21 +106,31 @@ def _fetch_dashboard_data(db_path: Path, limit: int = 300) -> Optional[dict[str,
 
 
 def _render_xray_rgba(rgb_frame: np.ndarray, attn_9x16: Optional[np.ndarray], view_mode: str) -> np.ndarray:
-    """Строит RGBA float32 текстуру (144, 256, 4) в зависимости от выбранного слоя глаз."""
+    """Строит RGBA float32 текстуру (144, 256, 4) с контрастной тепловой картой без синей заливки."""
     h, w = 144, 256
     if attn_9x16 is not None and view_mode != "Только кадр":
-        attn_norm = attn_9x16 - float(attn_9x16.min())
-        denom = float(attn_norm.max())
-        if denom > 1e-6:
-            attn_norm = attn_norm / denom
+        # Контрастная нормализация по перцентилям, чтобы единичный выброс не гасил остальные зоны
+        lo = float(np.percentile(attn_9x16, 15))
+        hi = float(np.percentile(attn_9x16, 98))
+        if hi - lo > 1e-7:
+            attn_norm = np.clip((attn_9x16 - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)
+        else:
+            attn_norm = np.zeros_like(attn_9x16, dtype=np.float32)
+
         attn_up = cv2.resize(attn_norm, (w, h), interpolation=cv2.INTER_CUBIC)
         heat_u8 = np.clip(attn_up * 255.0, 0, 255).astype(np.uint8)
-        heat_bgr = cv2.applyColorMap(heat_u8, cv2.COLORMAP_JET)
+        heat_bgr = cv2.applyColorMap(heat_u8, cv2.COLORMAP_INFERNO)
         heat_rgb = cv2.cvtColor(heat_bgr, cv2.COLOR_BGR2RGB)
         if view_mode == "Только карта внимания":
             vis_rgb = heat_rgb
         else:
-            vis_rgb = cv2.addWeighted(rgb_frame, 0.58, heat_rgb, 0.42, 0.0)
+            # Накладываем тепловую карту пропорционально её яркости (слабые зоны не затемняют кадр!)
+            alpha_mask = (attn_up[..., None] * 0.65).astype(np.float32)
+            vis_rgb = np.clip(
+                rgb_frame.astype(np.float32) * (1.0 - alpha_mask) + heat_rgb.astype(np.float32) * alpha_mask,
+                0,
+                255,
+            ).astype(np.uint8)
     else:
         vis_rgb = rgb_frame
 
