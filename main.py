@@ -104,6 +104,19 @@ class MetricsLogger:
                 ),
             )
 
+    def get_totals(self) -> tuple[int, int]:
+        """Возвращает (последний номер попытки, общее число шагов) из metrics.db."""
+        if not self.db_path.exists():
+            return 0, 0
+        try:
+            with self._lock, sqlite3.connect(self.db_path) as conn:
+                row = conn.execute("SELECT MAX(episode), MAX(total_steps) FROM episodes").fetchone()
+                if row and row[0] is not None:
+                    return int(row[0]), int(row[1] or 0)
+        except Exception:
+            pass
+        return 0, 0
+
 
 class SmartCheckpointManager:
     """Умное сохранение лучших моделей: best_damage.pt (до первых побед) и best_winrate.pt."""
@@ -165,9 +178,11 @@ class AsyncRLRunner:
 
         self.hot_cfg = HotConfig(config_path)
         self.trainer = RecurrentSACTrainer(config_path)
+        self._resumed_from_ckpt = bool(checkpoint)
+        self._ckpt_meta: dict[str, Any] = {}
         if checkpoint:
-            meta = self.trainer.load_checkpoint(checkpoint)
-            print(f"[Init] Загружен чекпоинт {checkpoint} | meta={meta}")
+            self._ckpt_meta = self.trainer.load_checkpoint(checkpoint)
+            print(f"[Init] Загружен чекпоинт {checkpoint} | meta={self._ckpt_meta}")
 
         buf_cap = int(self.hot_cfg.get_nested("replay_buffer", "capacity") or 180_000)
         seq_len = int(self.hot_cfg.get_nested("training", "seq_len") or 24)
@@ -223,6 +238,8 @@ class AsyncRLRunner:
     def run_train(self, max_episodes: int = 5000) -> None:
         warmup_steps = int(self.hot_cfg.get_nested("training", "warmup_steps") or 2000)
         batch_size = int(self.hot_cfg.get_nested("training", "batch_size") or 16)
+        if self._resumed_from_ckpt:
+            warmup_steps = min(warmup_steps, 1500)
         if self.dry_run:
             warmup_steps = 80
             batch_size = 4
@@ -232,15 +249,21 @@ class AsyncRLRunner:
         )
         learner_thread.start()
 
-        total_steps = 0
+        db_ep, db_steps = self.metrics_db.get_totals()
+        start_ep = max(db_ep, int(self._ckpt_meta.get("episode", 0)))
+        total_steps = max(db_steps, int(self._ckpt_meta.get("total_steps", 0)))
+
         recent_latencies: deque[float] = deque(maxlen=300)
         last_applied_ts = 1.0
 
-        print(f"[Train] Старт обучения | Boss={self.boss or 'Current'} | Warmup={warmup_steps} шагов | Device={self.trainer.device}")
+        print(
+            f"[Train] Старт обучения | Boss={self.boss or 'Current'} | Попытка #{start_ep + 1} | "
+            f"Шагов в базе: {total_steps:,} | Warmup буфера: {warmup_steps} | Device={self.trainer.device}"
+        )
 
         try:
             waiting_for_battle = False
-            for ep in range(1, max_episodes + 1):
+            for ep in range(start_ep + 1, start_ep + max_episodes + 1):
                 if self._stop_event.is_set():
                     break
 

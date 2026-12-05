@@ -147,17 +147,23 @@ class CupheadEnv(gym.Env):
         self._step_count = 0
 
         boss_override = (options or {}).get("boss_name", self.target_boss)
-        if self.mode == "train":
+
+        def _trigger_reload() -> None:
+            if self.mode != "train":
+                return
             if boss_override:
                 self.teleport_to_boss(str(boss_override))
             else:
                 self._run_coro(self.client.reset())
                 self._run_coro(self.client.read_message())
 
+        _trigger_reload()
+
         # Ждём завершения загрузки уровня Unity (пока episode_active=True и episode_done=False)
         neutral = {"horizontal": 0, "vertical": 0, "jump_parry": 0, "special": 0}
         tel: Dict[str, Any] = {}
-        deadline = time.perf_counter() + 10.0
+        last_retry = time.perf_counter()
+        deadline = last_retry + 15.0
         while True:
             self._run_coro(self.client.send_action(neutral))
             tel = self._run_coro(self.client.read_message()) or {}
@@ -165,7 +171,11 @@ class CupheadEnv(gym.Env):
                 break
             if tel.get("episode_active", False) and not tel.get("episode_done", False):
                 break
-            if time.perf_counter() >= deadline:
+            now = time.perf_counter()
+            if now - last_retry >= 3.5:
+                _trigger_reload()
+                last_retry = now
+            if now >= deadline:
                 break
             time.sleep(0.05)
         self._current_level_mode = str(tel.get("level_mode", "Level"))

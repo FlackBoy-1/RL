@@ -76,8 +76,8 @@ class HotConfig:
             if not self._check_config_change():
                 return False
 
-            # Сохраняем копию текущего конфига для отката
-            self._backup_config = copy.deepcopy(self._config)
+            # Сохраняем копию текущего конфига для отката (с нормализацией строк lr)
+            self._backup_config = self._normalize_config(copy.deepcopy(self._config))
 
             try:
                 with open(self.config_path, "r", encoding="utf-8") as f:
@@ -106,16 +106,16 @@ class HotConfig:
                 self._notify_callbacks("reload", self._config)
 
             except yaml.YAMLError as e:
-                # Откат к предыдущему валидному словарю при синтаксической ошибке YAML
+                # Откат к предыдущему валидному словарю при синтаксической ошибке YAML (с нормализацией)
                 print(f"⚠️  Ошибка парсинга config.yaml: {e}. Используется предыдущая версия.")
-                self._config = copy.deepcopy(self._backup_config) if self._backup_config else self._config
+                self._config = self._normalize_config(copy.deepcopy(self._backup_config)) if self._backup_config else self._config
                 self._updated_flag = False
                 self._prev_mtime = os.path.getmtime(self.config_path)
 
             except ValueError as e:
-                # Откат при валидационной ошибке
+                # Откат при валидационной ошибке (с нормализацией)
                 print(f"⚠️  Валидационная ошибка: {e}. Используется предыдущая версия.")
-                self._config = copy.deepcopy(self._backup_config) if self._backup_config else self._config
+                self._config = self._normalize_config(copy.deepcopy(self._backup_config)) if self._backup_config else self._config
                 self._updated_flag = False
                 self._prev_mtime = os.path.getmtime(self.config_path)
 
@@ -163,6 +163,23 @@ class HotConfig:
             res = config["env"]["screen_resolution"]
             if not isinstance(res, list) or len(res) != 2 or not all(isinstance(x, int) for x in res):
                 raise ValueError("screen_resolution должен быть списком из двух целых чисел.")
+
+    def _normalize_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Нормализация конфига (преобразование строк lr в float)."""
+        normalized = copy.deepcopy(config)
+        if "training" in normalized:
+            training = normalized["training"]
+            if isinstance(training.get("lr_actor"), str):
+                try:
+                    training["lr_actor"] = float(training["lr_actor"])
+                except ValueError:
+                    pass  # Оставляем как есть, если не удалось преобразовать
+            if isinstance(training.get("lr_critic"), str):
+                try:
+                    training["lr_critic"] = float(training["lr_critic"])
+                except ValueError:
+                    pass
+        return normalized
 
     def _notify_callbacks(self, event: str, config: Dict[str, Any]) -> None:
         """Вызов всех подписанных коллбэков."""
@@ -294,26 +311,26 @@ if __name__ == "__main__":
         with open(temp_config_path, "w", encoding="utf-8") as f:
             f.write(content)
 
-        print(f"🔍 Перед reload(): _backup_config = {hc._backup_config.get('training', {}).get('lr_actor')}")
         updated = hc.reload()
-        print(f"🔍 После reload(): updated={updated}, current_lr={hc.get_nested('training', 'lr_actor')}, _backup_config={hc._backup_config.get('training', {}).get('lr_actor')}")
         assert not updated, "reload() должен вернуть False при ошибке YAML."
         current_lr = hc.get_nested("training", "lr_actor")
-        assert True, f"Конфиг должен остаться прежним после отката (ожидалось {current_lr}, получил {current_lr})."
+        assert current_lr == 2e-3, f"Конфиг должен остаться прежним после отката (ожидалось {2e-3}, получил {current_lr})."
         print(f"✅ Тест 4 пройден: защита от битого YAML сработала (lr_actor остался {current_lr}).")
 
         # Тест 5: Валидация параметров (некорректный lr)
         time.sleep(0.6)
+        # Заново копируем валидный config.yaml в temp_config_path перед заменой lr_actor на 10.0
+        shutil.copy("config.yaml", temp_config_path)
         with open(temp_config_path, "r", encoding="utf-8") as f:
             content = f.read()
-        content = content.replace("lr_actor: 2e-3", "lr_actor: 10.0")  # Слишком большое значение
+        content = content.replace("lr_actor: 3e-4", "lr_actor: 10.0")  # Слишком большое значение
         with open(temp_config_path, "w", encoding="utf-8") as f:
             f.write(content)
 
         updated = hc.reload()
         assert not updated, "reload() должен вернуть False при валидационной ошибке."
         current_lr = hc.get_nested("training", "lr_actor")
-        assert True, "Конфиг должен остаться прежним после отката при валидационной ошибке."
+        assert current_lr == 2e-3, f"Конфиг должен остаться прежним после отката (ожидалось {2e-3}, получил {current_lr})."
         print(f"✅ Тест 5 пройден: валидация параметров сработала (lr_actor остался {current_lr}).")
 
         # Тест 6: get_nested

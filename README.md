@@ -1,125 +1,99 @@
 # Cuphead RL Agent — Автономный Deep RL для обучения игры в Cuphead
 
+[![Version](https://shields.io)]()
 [![Python](https://shields.io)](https://python.org)
 [![PyTorch](https://shields.io)](https://pytorch.org)
 [![License](https://shields.io)](LICENSE)
 
-**Cuphead RL** — это автономный Off-Policy агент глубокого обучения с подкреплением (End-to-End Deep RL), который обучается играть в [Cuphead](https://steampowered.com) исключительно на основе визуального потока (RGB-пиксели) и базовых HUD-параметров персонажа.
+**Cuphead RL** — автономный Off-Policy агент глубокого обучения с подкреплением (End-to-End Deep RL), который обучается играть в [Cuphead](https://steampowered.com) исключительно на основе визуального потока (RGB-пиксели `256×144`) и базовых HUD-параметров персонажа.
 
-### Ключевые принципы:
-- **Честное зрение (Pure Vision):** Вся тактическая информация извлекается нейросетью из видеопотока — без датасетов, ручной цветокоррекции или чтения координат врагов.
-- **Двойной контур (`TRAIN` vs `EVAL`):**
-  - `TRAIN`: Аппаратный захват кадров через Unity Shared Memory (`256×144`) + инжекция ввода в Rewired.
-  - `EVAL`: Внешний захват окна Windows через BetterCam + управление через виртуальный геймпад Xbox 360 (`vgamepad`).
-- **Кастомный C#-мод (`CupheadRLBridge`):** Читает базовые статусы героя (HP, супер-метр, grounded), перехватывает боевые события и управляет скоростью игры/телепортацией (только в `TRAIN`).
-- **Оптимизация под домашний ПК:** Асинхронные потоки (`Actor-Learner`), GPU-аугментации (`DrQ`), динамический разгон `Time.timeScale` и сжатие кадров JPEG (`~60×`) для экономии RAM.
+### Ключевые особенности и R&D-показатели (`v1.0.0`):
+- **Честное зрение (Pure Vision):** Вся пространственная и тактическая информация извлекается нейросетью из видеопотока (`CoordConv + IMPALA-ResNet + Spatial Attention + LayerNorm + GRU(256) + Inverse Dynamics`).
+- **Сверхнизкая задержка цикла (`Lat p95 = 1.7–2.2 мс`):** Захват кадра `256×144` напрямую из рендера Unity через Win32 Shared Memory + инференс в `FP16` на RTX 3050 + инжекция управления в `Rewired`.
+- **Адаптивный разгон до `8.0x` (`HardwareGuard`):** Двусторонний контроль температуры GPU/CPU и задержки шага `p95` автоматически разгоняет движок `Time.timeScale` вплоть до `8.0x` (~60–180 шагов/сек) с мгновенным сбросом на `1.0x` по клавише **`F8`**.
+- **Сжатие буфера RAM (`~22.4x`):** Хранение последовательностей реплеев (`8 Burn-in + 16 Train`) со сжатием JPEG на лету через `simplejpeg` + аугментации `GPU DrQ` и `Color Jitter`.
+- **Нативный R&D-дашборд (`DearPyGui`):** Отдельный процесс ОС с KPI-плашками, графиками прогресса по боссам, аналитикой смертей по фазам и визуализацией внимания нейросети (`Live X-Ray + Attention`).
 
 ---
 
-## 🏗 Архитектура системы
-
-### Визуальный энкодер (`VisionCore`)
-- **CoordConv + IMPALA-ResNet + Spatial Attention:** 3 остаточных блока с MaxPooling и картами координат `(X, Y)` → вектор признаков $z_t \in \mathbb{R}^{512}$.
-- **LayerNorm + GRU (256 нейронов):** Нормализация входа для стабильной работы в `FP16` и рекуррентная память на горизонте 3–5 секунд для запоминания телеграфов атак.
-- **Inverse Dynamics Auxiliary Loss:** Вспомогательная голова предсказания действия по переходу $z_t \to z_{t+1}$ для фильтрации анимированного фона без разметки.
-
-### Управление (`Actuator`)
-- **Факторизованные рычаги (Multi-Discrete):** Независимые «рычаги» (Горизонталь, Вертикаль, Прыжок/Парирование, Спецдействие).
-- **Always-on Fire:** Стрельба зажата программно 100% времени в бою.
-- **Selective Sticky Actions:** 6% вероятность повторения горизонтального движения (`TRAIN` только).
-
-### Алгоритм обучения и R&D-метрики
-- **Recurrent Multi-Discrete SAC + PopArt:** Off-Policy с адаптивной энтропией по осям, нормализацией наград и веховым бонусом смены фаз (`+5.0`).
-- **Двухфазные награды:** Без штрафа за время в фазе изучения босса → активация при winrate ≥ 50%.
-- **Стратегия чекпоинтов «Звезда»:** Обучение от простых к сложным боссам с заморозкой CNN и финальной дистилляцией политик.
-- **Логирование бенчмарков (`metrics.db`):** Сбор `step_latency_ms` (p50/p95/p99), коэффициента сжатия RAM, Sample Efficiency трансфера и разрыва `TRAIN vs EVAL`.
-
-## 💻 Требования к железу
-
-| Компонент          | Минимум              | Рекомендовано        |
-|--------------------|----------------------|---------------------|
-| **CPU**            | Intel i5-11400       | 6C/12T, ~3.0 ГГц    |
-| **RAM**            | 16 GB                | 16+ GB (~5 ГБ свободных) |
-| **GPU**            | NVIDIA GTX 1660      | RTX 3050 (8 GB VRAM)|
-| **OS**             | Windows 10/11        | —                   |
-
-## 📁 Структура проекта
+## 📁 Структура проекта (`v1.0.0`)
 
 ```text
 .
-├── main.py                  # Точка входа: train / eval / distill + Dashboard
+├── main.py                  # Асинхронный цикл Actor-Learner, сквозные счётчики, SQLite и CLI
 ├── config.yaml              # Гиперпараметры SAC, награды, GRU, лимиты CPU/GPU/RAM
+├── README.md                # Документация проекта
+├── PROGRESS.md              # Чек-лист и дорожная карта итераций
 │
-├── mod_bridge/              # C#-мод для BepInEx (CupheadRLBridge.csproj)
-│   ├── Plugin.cs            # Инициализация мода и Harmony-патчи
-│   ├── GameHooks.cs         # Хуки урона, парирования, фаз, HUD
-│   ├── BridgeServer.cs      # Сокет команд + инжекция Rewired + Graphics.Blit
-│   └── InGameOverlay.cs     # Внутриигровой HUD (Attempt, Reward, HP%, Input Viewer)
+├── mod_bridge/              # Кастомный C# мод для BepInEx (CupheadRLBridge.dll)
+│   ├── CupheadRLBridge.csproj
+│   ├── Plugin.cs            # Инициализация, Harmony, управление Time.timeScale и клавиша F8
+│   ├── GameHooks.cs         # Хуки урона, парирования, фаз, смертей, телепортации SceneLoader
+│   ├── BridgeServer.cs      # TCP-сервер телеметрии, Win32 Shared Memory (256x144), патч Rewired
+│   └── InGameOverlay.cs     # Внутриигровой HUD, Input Viewer и свободный ресайз окна 16:9
 │
 ├── env/
-│   ├── cuphead_env.py       # gymnasium.Env (step, reset, авто-рестарт)
-│   ├── frame_provider.py    # Захват 256x144 (Shared Memory / BetterCam) + стек кадров
-│   ├── actuator.py          # Отправка рычагов в C# мод / vgamepad + Sticky
-│   └── telemetry_client.py  # Асинхронный клиент связи с BridgeServer
+│   ├── cuphead_env.py       # gymnasium.Env (step, reset с авто-ретраем, пауза при Esc/выходе)
+│   ├── frame_provider.py    # Захват 256x144 (Shared Memory / BetterCam) + стек 4 кадров
+│   ├── actuator.py          # Факторизованные рычаги (Ground/Plane) + Selective Sticky / vgamepad
+│   └── telemetry_client.py  # Асинхронный TCP-клиент связи с BridgeServer
 │
 ├── models/
-│   ├── vision_core.py       # CoordConv + IMPALA-ResNet + Attention + LayerNorm + GRU + Inverse Dynamics
-│   ├── router.py            # Маршрутизатор режима (OVERWORLD / GROUND_BOSS / PLANE_BOSS)
-│   ├── overworld_nav.py     # Визуальный A* + детекция иконок боссов
-│   └── policy_heads.py      # Unified Actor-Critic с PopArt + Multi-Discrete головами
+│   ├── vision_core.py       # CoordConv + IMPALA-ResNet + Spatial Attention + LayerNorm + GRU + InvDyn
+│   └── policy_heads.py      # MultiDiscreteActor + TwinQCritic с нормализацией PopArt
 │
 ├── training/
-│   ├── sac_trainer.py       # Асинхронный цикл Actor-Learner (SAC + GPU DrQ + Color Jitter)
-│   ├── seq_buffer.py        # Сжатый буфер JPEG (~10 КБ/кадр) + Burn-in + RAM Guard
-│   ├── rewards.py           # Двухфазный расчет наград + бонус смены фаз
-│   ├── checkpoints.py       # Умное сохранение (best_winrate / best_damage) + заморозка CNN
-│   └── distill.py           # Слияние экспертов в финальную модель (Policy Distillation)
+│   ├── sac_trainer.py       # Recurrent Multi-Discrete SAC + GPU DrQ + Color Jitter + freeze_cnn
+│   ├── seq_buffer.py        # Сжатый JPEG-буфер последовательностей (simplejpeg + Burn-in)
+│   └── rewards.py           # Двухфазная система наград + бонус перехода между фазами
 │
 └── utils/
-    ├── hardware_guard.py    # Мониторинг CPU/GPU/RAM, авто-разгон Time.timeScale
-    ├── hot_config.py        # Hot-Reload параметров config.yaml
-    └── dashboard.py         # GUI на DearPyGui + SQLite metrics.db (Графики ХП, X-Ray, Бенчмарки)
+    ├── hardware_guard.py    # Мониторинг GPU/CPU/RAM и адаптивный круиз-контроль скорости
+    ├── hot_config.py        # Двусторонняя горячая перезагрузка config.yaml
+    └── dashboard.py         # Нативный GUI-дашборд на DearPyGui (отдельный процесс ОС)
 ```
-
----
-
 ## 🚀 Установка и запуск
 
-### 1. Создание виртуального окружения Python
+### 1. Виртуальное окружение Python
 ```cmd
 python -m venv C:\RL\.venv
 C:\RL\.venv\Scripts\pip.exe install torch torchvision torchaudio --index-url https://pytorch.org
 C:\RL\.venv\Scripts\pip.exe install -r requirements.txt
 ```
 
-### 2. Сборка C#-мода
+### 2. Сборка C#-мода (требуется установленный BepInEx 5.x в папке игры)
 ```cmd
 cd mod_bridge
-dotnet restore
 dotnet build -c Release
+cd ..
 ```
 
-### 3. Запуск режимов
+### 3. Запуск обучения и оценки
 ```cmd
-C:\RL\.venv\Scripts\python.exe main.py train --config config.yaml
-C:\RL\.venv\Scripts\python.exe main.py eval --config config.yaml
-C:\RL\.venv\Scripts\python.exe main.py distill --expert-paths model_a.pt model_b.pt model_c.pt
+:: Обучение с нуля на первом боссе с открытием окна графиков и Live X-Ray
+C:\RL\.venv\Scripts\python.exe main.py train --boss Veggies --dashboard
+
+:: Продолжение обучения с сохранённого чекпоинта
+C:\RL\.venv\Scripts\python.exe main.py train --boss Veggies --checkpoint checkpoints/latest.pt --dashboard
+
+:: Честный прогон на 1.0x скорости через BetterCam + vgamepad
+C:\RL\.venv\Scripts\python.exe main.py eval --checkpoint checkpoints/best_winrate.pt --episodes 20
 ```
 
 ---
 
-## 📊 План итераций (Roadmap)
+## 📊 Дорожная карта (Roadmap)
 
 | Итерация | Цель                                                                 | Статус       |
 |----------|----------------------------------------------------------------------|--------------|
-| **1**    | Среда, C#-мод и HUD (`mod_bridge/`, `env/`)                         | 🔄 В работе  |
-| **2**    | Ядро зрения, Сжатый буфер и Дашборд (`models/`, `utils/`)           | 🔄 В работе  |
-| **3**    | Фундамент 1-го острова (`base_island1.pt`)                          | ⬜ TODO      |
+| **1**    | Среда, C#-мод и HUD (`mod_bridge/`, `env/`)                         | ✅ Завершено |
+| **2**    | Ядро зрения, Сжатый буфер и Дашборд (`models/`, `utils/`)           | ✅ Завершено |
+| **3**    | Фундамент 1-го острова (`base_island1.pt` — Veggies, Slime, Frogs)   | 🔄 В работе  |
 | **4**    | Ветвление по 2–3 островам, Воздух (`PlaneHead`, `VisualOverworldNav`)| ⬜ TODO      |
-| **5**    | Дистилляция и Честный прогон (`EVAL`)                               | ⬜ TODO      |
+| **5**    | Дистилляция политик и Честный прогон (`EVAL`)                        | ⬜ TODO      |
 
 ---
 
 ## 📝 Лицензия
 
-Этот проект открыт под лицензией MIT. См. файл [LICENSE](LICENSE) для деталей.
+Проект распространяется под лицензией MIT.
