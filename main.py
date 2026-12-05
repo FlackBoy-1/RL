@@ -10,6 +10,8 @@ import asyncio
 from collections import deque
 from pathlib import Path
 import sqlite3
+import mmap
+import struct
 import sys
 import threading
 import time
@@ -25,7 +27,7 @@ from utils.hot_config import HotConfig
 
 
 class MetricsLogger:
-    """Лёгкий потокобезопасный логгер R&D-метрик в SQLite (metrics.db)."""
+    """Потокобезопасный логгер R&D-метрик в SQLite (metrics.db)."""
 
     def __init__(self, db_path: str | Path = "metrics.db"):
         self.db_path = Path(db_path)
@@ -45,12 +47,21 @@ class MetricsLogger:
                     won INTEGER,
                     winrate REAL,
                     boss_hp_left REAL,
+                    phase_reached INTEGER,
                     reward REAL,
                     latency_p50_ms REAL,
                     latency_p95_ms REAL,
+                    steps_per_sec REAL,
                     ram_compressed_mb REAL,
                     ram_ratio REAL,
-                    time_scale REAL
+                    time_scale REAL,
+                    critic_loss REAL,
+                    actor_loss REAL,
+                    inv_loss REAL,
+                    alpha REAL,
+                    gpu_temp REAL,
+                    vram_used_mb INTEGER,
+                    is_warmup INTEGER
                 )
             """)
 
@@ -60,9 +71,10 @@ class MetricsLogger:
                 """
                 INSERT INTO episodes (
                     ts, mode, boss, episode, total_steps, won, winrate,
-                    boss_hp_left, reward, latency_p50_ms, latency_p95_ms,
-                    ram_compressed_mb, ram_ratio, time_scale
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    boss_hp_left, phase_reached, reward, latency_p50_ms, latency_p95_ms,
+                    steps_per_sec, ram_compressed_mb, ram_ratio, time_scale,
+                    critic_loss, actor_loss, inv_loss, alpha, gpu_temp, vram_used_mb, is_warmup
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     time.time(),
@@ -73,12 +85,21 @@ class MetricsLogger:
                     int(row["won"]),
                     row["winrate"],
                     row["boss_hp_left"],
+                    row["phase_reached"],
                     row["reward"],
                     row["latency_p50_ms"],
                     row["latency_p95_ms"],
+                    row["steps_per_sec"],
                     row["ram_compressed_mb"],
                     row["ram_ratio"],
                     row["time_scale"],
+                    row["critic_loss"],
+                    row["actor_loss"],
+                    row["inv_loss"],
+                    row["alpha"],
+                    row["gpu_temp"],
+                    row["vram_used_mb"],
+                    int(row["is_warmup"]),
                 ),
             )
 
@@ -173,6 +194,10 @@ class AsyncRLRunner:
         self._current_level_mode = "Level"
         self._batch_scale = 1.0
         self._last_learner_metrics: dict[str, float] = {}
+        # Крошечный буфер Shared Memory для тепловой карты внимания (1 байт active + 9*16 float32 = 577 байт)
+        self._attn_mm = mmap.mmap(-1, 1 + 9 * 16 * 4, "CupheadRL_AttnMem")
+        self._attn_mm[0] = 0
+
 
     def _learner_worker(self, warmup_steps: int, batch_size: int) -> None:
         """Фоновый поток обучения нейросети на RTX 3050."""
@@ -234,6 +259,7 @@ class AsyncRLRunner:
                 hidden = self.trainer.encoder.init_hidden(1, self.trainer.device)
                 done = False
                 ep_steps = 0
+                ep_start_t = time.perf_counter()
 
                 while not done and not self._stop_event.is_set():
                     # Проверка заморозки CNN на первых N шагах трансфера
@@ -256,11 +282,17 @@ class AsyncRLRunner:
 
                     # Быстрый инференс Actor под блокировкой GPU
                     with self._gpu_lock:
-                        action, hidden, _ = self.trainer.select_action(
+                        action, hidden, attn_map = self.trainer.select_action(
                             obs["frames"], obs["hud"], hidden, level_mode=self._current_level_mode
                         )
 
                     next_obs, reward, term, trunc, step_info = self.env.step(action)
+                    actual_spd = float(step_info.get("telemetry", {}).get("actual_time_scale", last_applied_ts))
+                    if actual_spd <= 1.15:
+                        self._attn_mm[0] = 1
+                        self._attn_mm[1:] = np.ascontiguousarray(attn_map, dtype=np.float32).tobytes()
+                    else:
+                        self._attn_mm[0] = 0
                     done = term or trunc
                     self._current_level_mode = step_info.get("level_mode", self._current_level_mode)
                     if step_info.get("manual_exit", False):
@@ -292,6 +324,13 @@ class AsyncRLRunner:
                 p50 = float(np.percentile(recent_latencies, 50)) if recent_latencies else 0.0
                 p95 = float(np.percentile(recent_latencies, 95)) if recent_latencies else 0.0
 
+                tel_end = step_info.get("telemetry", {})
+                actual_spd = float(tel_end.get("actual_time_scale", last_applied_ts))
+                phase_reached = int(tel_end.get("phase", 1))
+                ep_dur = max(0.05, time.perf_counter() - ep_start_t)
+                sps = ep_steps / ep_dur
+                lm = self._last_learner_metrics
+
                 saved_notes = self.ckpt_mgr.update(self.trainer, boss_left, wr, ep, total_steps)
                 self.metrics_db.log_episode({
                     "mode": "train",
@@ -301,12 +340,21 @@ class AsyncRLRunner:
                     "won": won,
                     "winrate": wr,
                     "boss_hp_left": boss_left,
+                    "phase_reached": phase_reached,
                     "reward": ep_rew,
                     "latency_p50_ms": p50,
                     "latency_p95_ms": p95,
+                    "steps_per_sec": sps,
                     "ram_compressed_mb": ram_st["compressed_mb"],
                     "ram_ratio": ram_st["compression_ratio"],
-                    "time_scale": last_applied_ts,
+                    "time_scale": actual_spd,
+                    "critic_loss": lm.get("critic_loss", 0.0),
+                    "actor_loss": lm.get("actor_loss", 0.0),
+                    "inv_loss": lm.get("inv_loss", 0.0),
+                    "alpha": lm.get("alpha", self.trainer.init_alpha),
+                    "gpu_temp": hw.gpu_temp or 0.0,
+                    "vram_used_mb": hw.used_vram_mb or 0,
+                    "is_warmup": len(self.buffer) < warmup_steps,
                 })
 
                 status = "WIN!" if won else f"BossHP: {boss_left:5.1f}%"
