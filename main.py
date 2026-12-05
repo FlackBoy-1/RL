@@ -424,8 +424,8 @@ class AsyncRLRunner:
                 status = "WIN!" if won else f"BossHP: {boss_left:5.1f}%"
                 save_str = f" | SAVED: {', '.join(saved_notes)}" if saved_notes else ""
                 print(
-                    f"Ep {ep:04d} | Steps: {total_steps:7d} | {status} | WR: {wr*100:5.1f}% | "
-                    f"Rew: {ep_rew:6.2f} | Lat(p95): {p95:4.1f}ms | RAM: {ram_st['compressed_mb']:.1f}MB ({ram_st['compression_ratio']}x) | "
+                    f"Ep {ep:04d} | Steps: {total_steps:7d} (+{ep_steps:3d}, {ep_dur:4.1f}s, {sps:4.1f}Hz) | {status} | "
+                    f"Rew: {ep_rew:6.2f} | Lat(p95): {p95:4.1f}ms | RAM: {ram_st['compressed_mb']:.1f}MB | "
                     f"Speed: {last_applied_ts:.1f}x{save_str}"
                 )
                 if ep % 10 == 0 and lm:
