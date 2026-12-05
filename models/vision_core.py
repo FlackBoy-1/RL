@@ -223,6 +223,7 @@ class VisionCore(nn.Module):
             hidden = self.init_hidden(b, device=fused.device, dtype=fused.dtype)
 
         # Запускаем GRU в FP32 при активном autocast для абсолютной численной точности
+        self.gru.flatten_parameters()
         with torch.amp.autocast("cuda", enabled=False):
             gru_out, next_hidden = self.gru(fused.float(), hidden.float())
 
