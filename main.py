@@ -217,10 +217,14 @@ class AsyncRLRunner:
 
     def _learner_worker(self, warmup_steps: int, batch_size: int) -> None:
         """Фоновый поток обучения нейросети на RTX 3050."""
+        started_msg = False
         while not self._stop_event.is_set():
             if len(self.buffer) < warmup_steps:
                 time.sleep(0.05)
                 continue
+            if not started_msg:
+                print(f"\n[Learner] Буфер прогрет ({len(self.buffer)} шагов)! Запускаю градиентное обучение на {self.trainer.device}...\n")
+                started_msg = True
 
             eff_batch = max(4, int(batch_size * self._batch_scale))
             try:
@@ -294,7 +298,9 @@ class AsyncRLRunner:
                     cur_p95 = float(np.percentile(recent_latencies, 95)) if len(recent_latencies) >= 10 else 0.0
                     hw = self.guard.check(step_latency_ms=cur_p95)
                     self._batch_scale = hw.batch_scale
-                    self.buffer.allow_growth = hw.ram_level == "normal"
+                    # Гарантируем минимум 1 ГБ (~100 000 сжатых шагов) под буфер в любом случае
+                    ram_used_mb = self.buffer.ram_stats["compressed_mb"]
+                    self.buffer.allow_growth = (hw.ram_level == "normal") or (ram_used_mb < 1024.0)
 
                     if hw.paused and not self.dry_run:
                         time.sleep(1.0)
