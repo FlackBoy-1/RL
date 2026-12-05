@@ -22,6 +22,7 @@ import numpy as np
 from env.cuphead_env import CupheadEnv
 from training.sac_trainer import RecurrentSACTrainer
 from training.seq_buffer import SequenceReplayBuffer
+from utils.dashboard import DashboardProcess
 from utils.hardware_guard import HardwareGuard
 from utils.hot_config import HotConfig
 
@@ -439,23 +440,32 @@ def main() -> None:
     parser.add_argument("--checkpoint", default=None, help="Путь к чекпоинту .pt для продолжения/EVAL")
     parser.add_argument("--freeze-cnn-steps", type=int, default=0, help="Заморозить CNN на первые N шагов")
     parser.add_argument("--episodes", type=int, default=5000, help="Максимум эпизодов")
+    parser.add_argument("--dashboard", action="store_true", help="Открыть нативное окно графиков DearPyGui")
     args = parser.parse_args()
 
     if args.mode == "dry-run":
         _run_dry_test()
         return
 
-    runner = AsyncRLRunner(
-        config_path=args.config,
-        mode=args.mode,
-        boss=args.boss,
-        checkpoint=args.checkpoint,
-        freeze_cnn_steps=args.freeze_cnn_steps,
-    )
-    if args.mode == "train":
-        runner.run_train(max_episodes=args.episodes)
-    else:
-        runner.run_eval(num_episodes=args.episodes)
+    dash = DashboardProcess("metrics.db", args.config) if args.dashboard else None
+    if dash is not None:
+        dash.start()
+
+    try:
+        runner = AsyncRLRunner(
+            config_path=args.config,
+            mode=args.mode,
+            boss=args.boss,
+            checkpoint=args.checkpoint,
+            freeze_cnn_steps=args.freeze_cnn_steps,
+        )
+        if args.mode == "train":
+            runner.run_train(max_episodes=args.episodes)
+        else:
+            runner.run_eval(num_episodes=args.episodes)
+    finally:
+        if dash is not None:
+            dash.stop()
 
 
 if __name__ == "__main__":
