@@ -192,8 +192,14 @@ class CupheadEnv(gym.Env):
         self._step_count += 1
 
         cmd = self.actuator.step(action, level_mode=self._current_level_mode)
-        self._run_coro(self.client.send_action(cmd))
-        tel = self._run_coro(self.client.read_message()) or {}
+        neutral = {"horizontal": 0, "vertical": 0, "jump_parry": 0, "special": 0}
+        while True:
+            self._run_coro(self.client.send_action(cmd))
+            tel = self._run_coro(self.client.read_message()) or {}
+            if self.mock_mode or not tel.get("is_paused", False):
+                break
+            cmd = neutral
+            time.sleep(0.1)
 
         self._current_level_mode = str(tel.get("level_mode", self._current_level_mode))
         reward = self.rewards.compute(tel)
