@@ -443,14 +443,20 @@ namespace CupheadRLBridge
         private static void Postfix(int actionId, ref bool __result)
         {
             if (PauseManager.state == PauseManager.State.Paused) return;
-            if (actionId == 2 || actionId == 3 || actionId == 4 || actionId == 6 || actionId == 7)
+            lock (Plugin.StateLock)
             {
-                lock (Plugin.StateLock)
+                bool botControl = (Plugin.State.Mode == BridgeMode.TRAIN && Plugin.State.EpisodeActive);
+                if (botControl && Level.Current != null && Level.Current.Started && !Level.Current.Ending)
                 {
-                    bool botControl = (Plugin.State.Mode == BridgeMode.TRAIN && Plugin.State.EpisodeActive);
-                    if (botControl && Level.Current != null && Level.Current.Started && !Level.Current.Ending)
+                    if (actionId == 2 || actionId == 3 || actionId == 4 || actionId == 6 || actionId == 7)
                     {
                         __result = BotInputHelper.IsBotButtonDown(actionId);
+                        return;
+                    }
+                    // Блокируем кнопку смены оружия/карточек (actionId 5), разрешаем только Esc (паузу)
+                    if (actionId == 5)
+                    {
+                        __result = false;
                         return;
                     }
                 }

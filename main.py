@@ -227,6 +227,11 @@ class AsyncRLRunner:
                 print(f"\n[Learner] Буфер прогрет ({len(self.buffer)} шагов)! Запускаю градиентное обучение на {self.trainer.device}...\n")
                 started_msg = True
 
+            # Защита от переобучения: не больше 1 градиентного обновления на каждые 2 новых шага в игре
+            if self.trainer.update_steps * 2 >= len(self.buffer):
+                time.sleep(0.03)
+                continue
+
             eff_batch = max(4, int(batch_size * self._batch_scale))
             try:
                 batch = self.buffer.sample(batch_size=eff_batch)
