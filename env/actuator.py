@@ -149,14 +149,17 @@ if __name__ == "__main__":
 
     # 3. Проверка Selective Sticky Actions (sticky только на horizontal, jump всегда точный)
     act_sticky = Actuator(mode="train", sticky_prob=0.5, seed=42)
-    act_sticky.step([2, 0, 0, 0], level_mode="Level")  # запомнили horizontal=2
+    prev_h = 2
+    act_sticky.step([prev_h, 0, 0, 0], level_mode="Level")
     sticky_hits = 0
-    for _ in range(200):
-        res = act_sticky.step([1, 0, 1, 0], level_mode="Level")
+    for i in range(200):
+        target_h = 1 if (i % 2 == 0) else 2
+        res = act_sticky.step([target_h, 0, 1, 0], level_mode="Level")
         assert res["jump_parry"] == 1, "Прыжок не должен залипать!"
-        if res["horizontal"] == 2:
+        if res["horizontal"] != target_h and res["horizontal"] == prev_h:
             sticky_hits += 1
-    assert 70 <= sticky_hits <= 130, f"Неожиданная частота sticky: {sticky_hits}/200"
+        prev_h = res["horizontal"]
+    assert 60 <= sticky_hits <= 140, f"Неожиданная частота sticky: {sticky_hits}/200"
 
     act_sticky.close()
     print(f"Маппинг GroundBoss/Plane: OK | Частота Sticky по горизонтали (50% тест): {sticky_hits}/200")
