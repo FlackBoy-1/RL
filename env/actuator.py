@@ -110,11 +110,11 @@ class Actuator:
         if cmd["jump_parry"] == 1:
             gp.press_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
 
-        # Спецдействия: 1=Dash (Y), 2=Lock (RB), 3=EX/Super (B)
+        # Спецдействия: 1=Dash (Y), 2=Lock (RT), 3=EX/Super (B)
         if cmd["special"] == 1:
             gp.press_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_Y)
         elif cmd["special"] == 2:
-            gp.press_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_RIGHT_SHOULDER)
+            gp.right_trigger(value=255)
         elif cmd["special"] == 3:
             gp.press_button(button=vg.XUSB_BUTTON.XUSB_GAMEPAD_B)
 

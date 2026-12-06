@@ -90,21 +90,21 @@ class TelemetryClient:
             ok = await self._send_raw(message)
         return ok
 
-    async def read_message(self) -> Optional[dict[str, Any]]:
-        """Чтение одного фрейма (4 байта длины + JSON)."""
+    async def read_message(self, timeout: float = 2.0) -> Optional[dict[str, Any]]:
+        """Чтение одного фрейма (4 байта длины + JSON) с защитой от зависания."""
         if not self.reader:
             return None
         try:
-            header = await self.reader.readexactly(4)
+            header = await asyncio.wait_for(self.reader.readexactly(4), timeout=timeout)
             (length,) = struct.unpack(">I", header)
             if length > 10 * 1024 * 1024:
                 raise ValueError(f"Слишком большой пакет: {length} байт")
-            body = await self.reader.readexactly(length)
+            body = await asyncio.wait_for(self.reader.readexactly(length), timeout=timeout)
             msg = json.loads(body.decode("utf-8"))
             msg_type = msg.get("type", "telemetry")
             await self._dispatch_event(msg_type, msg)
             return msg
-        except (asyncio.IncompleteReadError, ConnectionResetError):
+        except (asyncio.IncompleteReadError, ConnectionResetError, asyncio.TimeoutError):
             await self.close()
             return None
         except Exception as e:
@@ -116,17 +116,29 @@ class TelemetryClient:
         """Отправка вектора действий агента."""
         return await self.send_message({"type": "action", "timestamp": time.time(), "action": action})
 
-    async def reset(self) -> bool:
+    async def query_telemetry(self) -> Optional[dict[str, Any]]:
+        """Запрос актуальной телеметрии после физического тика игры."""
+        if not await self.send_message({"type": "query"}):
+            return None
+        return await self.read_message()
+
+    async def reset(self, attempt: int = -1) -> bool:
         """Сброс эпизода."""
-        return await self.send_message({"type": "reset"})
+        payload: dict[str, Any] = {"type": "reset"}
+        if attempt >= 0:
+            payload["attempt"] = int(attempt)
+        return await self.send_message(payload)
 
     async def set_time_scale(self, multiplier: float) -> bool:
         """Установка ускорения времени в Unity."""
         return await self.send_message({"type": "time_scale", "multiplier": float(multiplier)})
 
-    async def teleport(self, boss_name: str) -> bool:
+    async def teleport(self, boss_name: str, attempt: int = -1) -> bool:
         """Телепортация к боссу (режим TRAIN)."""
-        return await self.send_message({"type": "teleport", "boss_name": boss_name})
+        payload: dict[str, Any] = {"type": "teleport", "boss_name": boss_name}
+        if attempt >= 0:
+            payload["attempt"] = int(attempt)
+        return await self.send_message(payload)
 
     async def close(self) -> None:
         """Корректное закрытие сокета."""
@@ -155,8 +167,8 @@ async def _handle_mock_client(reader: asyncio.StreamReader, writer: asyncio.Stre
             if msg_type == "init":
                 continue
 
-            step += 1
-            if msg_type == "action":
+            if msg_type == "query":
+                step += 1
                 reply = {
                     "type": "telemetry",
                     "step": step,
@@ -207,7 +219,9 @@ async def smoke_test() -> None:
                 "special": 0,
             })
             assert ok, f"Сбой отправки на шаге {i}"
-            msg = await asyncio.wait_for(client.read_message(), timeout=2.0)
+            ack = await client.read_message()
+            assert ack is not None and ack.get("ok") is True, f"Нет ack на action: {ack}"
+            msg = await client.query_telemetry()
             assert msg is not None and msg["type"] == "telemetry", f"Некорректный ответ: {msg}"
             rtts_ms.append((time.perf_counter() - t0) * 1000.0)
 

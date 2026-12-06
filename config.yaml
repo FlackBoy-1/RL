@@ -28,39 +28,40 @@ model:
 
 # === REWARD ENGINE ===
 rewards:
-  boss_damage_scale: 0.05       # 0.05 за 1 HP урона боссу
-  minion_damage_scale: 0.012    # Базовая награда за урон по миньонам
+  boss_damage_scale: 0.10
+  minion_damage_scale: 0.006
   minion_decay: 0.85            # Затухание при непрерывном фарме миньонов
-  phase_transition_bonus: 5.0   # Веховый бонус за смену фазы босса
-  parry_bonus: 1.5              # Бонус за успешное парирование
-  win_bonus: 20.0               # Бонус за полную победу над боссом
+  phase_transition_bonus: 15.0  # Веховый бонус за смену фазы босса
+  parry_bonus: 2.0              # Бонус за успешное парирование
+  win_bonus: 50.0               # Бонус за полную победу над боссом
+  survival_bonus: 0.0           # Отключено: поощряем только реальный урон, парирования и победу
   hp_penalties:
     lost_3rd: -3.0
     lost_2nd: -5.0
     death: -15.0
   time_penalty:
     winrate_threshold: 0.50     # Включается при достижении 50% побед
-    penalty_per_step: -0.01
+    penalty_per_step: 0.0       # Отключено, чтобы не ломать статистику PopArt при выходе на 50% побед
 
 # === TRAINING HYPERPARAMETERS ===
 training:
   algorithm: "Recurrent Multi-Discrete SAC"
-  lr_encoder: 1.5e-4
-  lr_actor: 3e-4
-  lr_critic: 3e-4
-  lr_alpha: 3e-4
-  gamma: 0.99
+  lr_encoder: 1.0e-4
+  lr_actor: 2e-4
+  lr_critic: 2e-4
+  lr_alpha: 2e-4
+  gamma: 0.985
   tau: 0.005
-  init_alpha: 0.20
-  target_entropy_ratio: 0.65
-  batch_size: 8
+  init_alpha: 0.16
+  target_entropy_ratio: 0.35
+  batch_size: 10
   seq_len: 20
   burn_in_steps: 4
   inverse_dynamics_weight: 0.15
-  popart_beta: 3e-4
+  popart_beta: 1e-4
   grad_clip: 1.0
   update_freq: 1
-  warmup_steps: 3000
+  warmup_steps: 2000
 
 # === ACTION SPACE (FACTORIZED LEVERS) ===
 actions:

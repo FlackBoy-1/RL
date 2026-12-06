@@ -119,12 +119,12 @@ class CupheadEnv(gym.Env):
             self._run_coro(self.client.read_message())
         return bool(ok)
 
-    def teleport_to_boss(self, boss_name: str) -> bool:
+    def teleport_to_boss(self, boss_name: str, attempt: int = -1) -> bool:
         """Телепортация к целевому боссу (строго в режиме TRAIN)."""
         if self.mode != "train":
             return False
         self._ensure_connected()
-        ok = self._run_coro(self.client.teleport(boss_name))
+        ok = self._run_coro(self.client.teleport(boss_name, attempt=attempt))
         if ok:
             self._run_coro(self.client.read_message())
         return bool(ok)
@@ -149,14 +149,15 @@ class CupheadEnv(gym.Env):
         self._step_count = 0
 
         boss_override = (options or {}).get("boss_name", self.target_boss)
+        attempt_idx = int((options or {}).get("attempt", -1))
 
         def _trigger_reload() -> None:
             if self.mode != "train":
                 return
             if boss_override:
-                self.teleport_to_boss(str(boss_override))
+                self.teleport_to_boss(str(boss_override), attempt=attempt_idx)
             else:
-                self._run_coro(self.client.reset())
+                self._run_coro(self.client.reset(attempt=attempt_idx))
                 self._run_coro(self.client.read_message())
 
         _trigger_reload()
@@ -168,7 +169,8 @@ class CupheadEnv(gym.Env):
         deadline = last_retry + 15.0
         while True:
             self._run_coro(self.client.send_action(neutral))
-            tel = self._run_coro(self.client.read_message()) or {}
+            self._run_coro(self.client.read_message())
+            tel = self._run_coro(self.client.query_telemetry()) or {}
             if self.mock_mode:
                 break
             if tel.get("episode_active", False) and not tel.get("episode_done", False):
@@ -204,16 +206,42 @@ class CupheadEnv(gym.Env):
         self._ensure_connected()
         self._step_count += 1
 
+        if self._current_level_mode.lower() == "plane" and len(action) != 3:
+            raise ValueError(f"Ожидалось 3 оси действий для режима Plane, получено {len(action)}: {action}")
+
         cmd = self.actuator.step(action, level_mode=self._current_level_mode)
         cmd["ep_reward"] = round(float(self.rewards.episode_reward), 2)
         neutral = {"horizontal": 0, "vertical": 0, "jump_parry": 0, "special": 0}
+
+        # 1. Применяем действие в C# (сервер отвечает ack)
+        self._run_coro(self.client.send_action(cmd))
+        self._run_coro(self.client.read_message())
+
+        # 2. Ждём новый отрендеренный кадр после физического тика
+        fid_before = -1
+        if self.mock_mode or self.frame_provider is None:
+            frames = np.zeros((12, 144, 256), dtype=np.uint8)
+            latest_rgb = self._last_latest_rgb
+        else:
+            frames, latest_rgb = self.frame_provider.step(wait_new=True)
+            self._last_latest_rgb = latest_rgb
+            fid_before = self.frame_provider._last_frame_id
+
+        # 3. Забираем телеметрию с наградой ПОСЛЕ выполнения действия в тике
         while True:
-            self._run_coro(self.client.send_action(cmd))
-            tel = self._run_coro(self.client.read_message()) or {}
+            tel = self._run_coro(self.client.query_telemetry()) or {}
             if self.mock_mode or not tel.get("is_paused", False):
                 break
-            cmd = neutral
+            self._run_coro(self.client.send_action(neutral))
+            self._run_coro(self.client.read_message())
             time.sleep(0.1)
+
+        if fid_before >= 0 and self.frame_provider is not None and self.frame_provider._mm is not None:
+            import struct
+            fid_after = struct.unpack("<i", self.frame_provider._mm[:4])[0]
+            if fid_after - fid_before > 1 and (t0 - getattr(self, "_last_drift_warn", 0.0)) >= 5.0:
+                self._last_drift_warn = t0
+                print(f"[Env] Предупреждение: дрейф кадров за query ({fid_after - fid_before} тиков)")
 
         self._current_level_mode = str(tel.get("level_mode", self._current_level_mode))
         reward = self.rewards.compute(tel)
@@ -227,12 +255,11 @@ class CupheadEnv(gym.Env):
         if terminated:
             self.rewards.record_episode_result(won)
 
-        if self.mock_mode or self.frame_provider is None:
-            frames = np.zeros((12, 144, 256), dtype=np.uint8)
-            latest_rgb = self._last_latest_rgb
-        else:
-            frames, latest_rgb = self.frame_provider.step(wait_new=True)
-            self._last_latest_rgb = latest_rgb
+        # В EVAL выравниваем частоту принятия решений под target_step_hz (без 60 Hz джиттера)
+        if self.mode == "eval" and not self.mock_mode:
+            elapsed = time.perf_counter() - t0
+            if elapsed < self.step_interval_sec:
+                time.sleep(self.step_interval_sec - elapsed)
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         obs = {"frames": frames, "hud": self._extract_hud(tel)}
@@ -244,6 +271,7 @@ class CupheadEnv(gym.Env):
             "winrate": self.rewards.winrate,
             "episode_reward": self.rewards.episode_reward,
             "boss_hp_percent": float(tel.get("boss_hp_percent", 0.0)),
+            "episode_timer": float(tel.get("timer", tel.get("episode_timer", 0.0))),
             "step_latency_ms": latency_ms,
             "latest_rgb": latest_rgb,
         }

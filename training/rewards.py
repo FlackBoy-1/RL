@@ -44,6 +44,7 @@ class RewardCalculator:
         self.pen_hp2: float = float(hp_pen.get("lost_2nd", -5.0))
         self.pen_death: float = float(hp_pen.get("death", -15.0))
 
+        self.survival_bonus: float = float(rw.get("survival_bonus", 0.015))
         tp = rw.get("time_penalty", {})
         self.time_pen_threshold: float = float(tp.get("winrate_threshold", 0.50))
         self.time_pen_value: float = float(tp.get("penalty_per_step", -0.01))
@@ -119,9 +120,8 @@ class RewardCalculator:
                 # На случай мгновенной смерти (падение в пропасть и т.д.)
                 reward += self.pen_death
         else:
-            # 7. Двухфазный штраф за время (включается только при winrate >= 50%)
-            if self.winrate >= self.time_pen_threshold:
-                reward += self.time_pen_value
+            # 7. Постоянный шаговый компонент без переключения по winrate (защита PopArt)
+            reward += self.time_pen_value
 
         self._episode_reward += reward
         return float(reward)

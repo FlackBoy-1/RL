@@ -73,17 +73,16 @@ class FrameProvider:
         while True:
             frame_id = struct.unpack("<i", self._mm[:4])[0]
             if not wait_new or frame_id != self._last_frame_id or time.perf_counter() >= deadline:
-                self._last_frame_id = frame_id
-                break
+                raw = np.frombuffer(
+                    self._mm[self.HEADER_BYTES : self.HEADER_BYTES + self.FRAME_BYTES],
+                    dtype=np.uint8,
+                ).reshape((self.HEIGHT, self.WIDTH, self.CHANNELS))
+                frame = np.ascontiguousarray(np.flipud(raw))
+                frame_id_after = struct.unpack("<i", self._mm[:4])[0]
+                if frame_id_after == frame_id or time.perf_counter() >= deadline:
+                    self._last_frame_id = frame_id_after
+                    return frame
             time.sleep(0.0005)
-
-        raw = np.frombuffer(
-            self._mm[self.HEADER_BYTES : self.HEADER_BYTES + self.FRAME_BYTES],
-            dtype=np.uint8,
-        ).reshape((self.HEIGHT, self.WIDTH, self.CHANNELS))
-
-        # Unity Texture2D хранит строки снизу вверх -> переворачиваем по вертикали
-        return np.ascontiguousarray(np.flipud(raw))
 
     def _read_eval_frame(self) -> np.ndarray:
         if self._camera is None:

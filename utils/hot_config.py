@@ -126,8 +126,8 @@ class HotConfig:
         # Валидация rewards
         if "rewards" in config:
             rewards = config["rewards"]
-            if isinstance(rewards.get("boss_damage"), (int, float)) and not -10 < rewards["boss_damage"] < 10:
-                raise ValueError("boss_damage должен быть в диапазоне (-10, 10).")
+            if isinstance(rewards.get("boss_damage_scale"), (int, float)) and not -10 < rewards["boss_damage_scale"] < 10:
+                raise ValueError("boss_damage_scale должен быть в диапазоне (-10, 10).")
             if "hp_penalties" in rewards:
                 for key, val in rewards["hp_penalties"].items():
                     if not isinstance(val, (int, float)) or val < -20 or val > 0:

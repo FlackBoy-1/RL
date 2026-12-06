@@ -75,9 +75,9 @@ def _fetch_dashboard_data(db_path: Path, limit: int = 300) -> Optional[dict[str,
     episodes = [float(r[0]) for r in asc]
     damages = [max(0.0, 100.0 - float(r[4])) for r in asc]
     winrates = [float(r[3]) * 100.0 for r in asc]
-    critic_losses = [float(r[13]) for r in asc]
-    actor_losses = [float(r[14]) for r in asc]
-    inv_losses = [float(r[15]) for r in asc]
+    critic_losses = [float(r[13] or 0.0) for r in asc]
+    actor_losses = [float(r[14] or 0.0) for r in asc]
+    inv_losses = [float(r[15] or 0.0) for r in asc]
 
     # Скользящее среднее урона по 10 попыткам для сглаженного тренда
     dmg_ma: list[float] = []
@@ -106,16 +106,18 @@ def _fetch_dashboard_data(db_path: Path, limit: int = 300) -> Optional[dict[str,
 
 
 def _render_xray_rgba(rgb_frame: np.ndarray, attn_9x16: Optional[np.ndarray], view_mode: str) -> np.ndarray:
-    """Строит RGBA float32 текстуру (144, 256, 4) в оригинальной палитре COLORMAP_JET."""
+    """Строит RGBA float32 текстуру (144, 256, 4) в палитре COLORMAP_JET с подавлением фонового шума."""
     h, w = 144, 256
     if attn_9x16 is not None and view_mode != "Только кадр":
         attn_f = np.nan_to_num(attn_9x16.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-        lo = float(attn_f.min())
-        hi = float(attn_f.max())
-        if hi - lo > 1e-12:
-            attn_norm = (attn_f - lo) / (hi - lo)
+        lo = float(np.percentile(attn_f, 10))
+        hi = float(np.percentile(attn_f, 99))
+        if hi - lo > 1e-4:
+            attn_norm = np.clip((attn_f - lo) / (hi - lo), 0.0, 1.0)
+            # Гамма-коррекция подавляет слабый фон в синий (0.0) и подсвечивает пики в красный (1.0)
+            attn_norm = np.power(attn_norm, 1.35)
         else:
-            attn_norm = np.full_like(attn_f, 0.5, dtype=np.float32)
+            attn_norm = np.zeros_like(attn_f, dtype=np.float32)
 
         attn_up = cv2.resize(attn_norm, (w, h), interpolation=cv2.INTER_CUBIC)
         heat_u8 = np.clip(attn_up * 255.0, 0, 255).astype(np.uint8)
@@ -124,21 +126,31 @@ def _render_xray_rgba(rgb_frame: np.ndarray, attn_9x16: Optional[np.ndarray], vi
         if view_mode == "Только карта внимания":
             vis_rgb = heat_rgb
         else:
-            vis_rgb = cv2.addWeighted(rgb_frame, 0.58, heat_rgb, 0.42, 0.0)
+            vis_rgb = cv2.addWeighted(rgb_frame, 0.62, heat_rgb, 0.38, 0.0)
     else:
         vis_rgb = rgb_frame
 
     rgba = np.ones((h, w, 4), dtype=np.float32)
     rgba[:, :, :3] = vis_rgb.astype(np.float32) * (1.0 / 255.0)
     return rgba
-def _dashboard_process_entry(db_path_str: str, config_path_str: str, shm_name: str) -> None:
+def _dashboard_process_entry(
+    db_path_str: str, config_path_str: str, shm_name: str, stop_event: Optional[Any] = None
+) -> None:
     if not DPG_AVAILABLE:
         print("[Dashboard] DearPyGui не установлен.")
         return
 
     db_path = Path(db_path_str)
     hot_cfg = HotConfig(config_path_str)
-    state = {"active_view": "Прогресс по боссу", "eye_layer": "Кадр + Внимание (Attention)"}
+    state: dict[str, Any] = {
+        "active_view": "Прогресс по боссу",
+        "eye_layer": "Кадр + Внимание (Attention)",
+        "phase_deaths": {1: 0, 2: 0, 3: 0},
+        "episodes": [],
+        "damages": [],
+        "dmg_ma": [],
+        "winrates": [],
+    }
 
     dpg.create_context()
 
@@ -212,7 +224,8 @@ def _dashboard_process_entry(db_path_str: str, config_path_str: str, shm_name: s
             with dpg.child_window(width=825, height=575, border=True):
                 # Экран 1: Прогресс по боссу (графики всегда заполнены от края до края)
                 with dpg.group(tag="view_progress", show=True):
-                    with dpg.plot(label="Урон по боссу (% снятого HP за попытку)", height=265, width=805):
+                    dpg.add_text("Наведите курсор на график, чтобы увидеть точные значения попытки", tag="progress_hover_info", color=(140, 220, 255))
+                    with dpg.plot(label="Урон по боссу (% снятого HP за попытку)", height=252, width=805, tag="plot_dmg", crosshairs=True):
                         dpg.add_plot_legend()
                         dpg.add_plot_axis(dpg.mvXAxis, label="Попытка", tag="x_dmg")
                         with dpg.plot_axis(dpg.mvYAxis, label="Урон %", tag="y_dmg"):
@@ -220,7 +233,7 @@ def _dashboard_process_entry(db_path_str: str, config_path_str: str, shm_name: s
                             dpg.add_line_series([], [], label="Урон за попытку", parent="y_dmg", tag="series_dmg")
                             dpg.add_line_series([], [], label="Тренд (среднее за 10)", parent="y_dmg", tag="series_dmg_ma")
 
-                    with dpg.plot(label="Скользящий WinRate (%) за последние 50 попыток", height=265, width=805):
+                    with dpg.plot(label="Скользящий WinRate (%) за последние 50 попыток", height=252, width=805, tag="plot_wr", crosshairs=True):
                         dpg.add_plot_axis(dpg.mvXAxis, label="Попытка", tag="x_wr")
                         with dpg.plot_axis(dpg.mvYAxis, label="WinRate %", tag="y_wr"):
                             dpg.set_axis_limits("y_wr", 0, 105)
@@ -229,12 +242,16 @@ def _dashboard_process_entry(db_path_str: str, config_path_str: str, shm_name: s
                 # Экран 2: Смерти по фазам босса
                 with dpg.group(tag="view_phases", show=False):
                     dpg.add_text("РАСПРЕДЕЛЕНИЕ ПОРАЖЕНИЙ ПО ФАЗАМ БОССА", color=(255, 200, 80))
-                    with dpg.plot(label="Количество смертей на каждой фазе", height=480, width=805):
+                    dpg.add_text("Наведите курсор на столбец фазы для просмотра точной статистики", tag="phase_hover_info", color=(140, 220, 255))
+                    with dpg.plot(label="Количество смертей на каждой фазе", height=465, width=805, tag="plot_phases"):
                         dpg.add_plot_axis(dpg.mvXAxis, label="Фаза босса", tag="x_phases")
                         dpg.set_axis_limits("x_phases", 0.4, 3.6)
                         dpg.set_axis_ticks("x_phases", (("Фаза 1", 1.0), ("Фаза 2", 2.0), ("Фаза 3", 3.0)))
                         with dpg.plot_axis(dpg.mvYAxis, label="Смертей", tag="y_phases"):
                             dpg.add_bar_series([1.0, 2.0, 3.0], [0.0, 0.0, 0.0], weight=0.45, parent="y_phases", tag="series_phases")
+                        dpg.add_plot_annotation(label="0", default_value=(1.0, 0.0), offset=(0, -14), color=(255, 255, 255, 230), tag="ann_phase_1")
+                        dpg.add_plot_annotation(label="0", default_value=(2.0, 0.0), offset=(0, -14), color=(255, 255, 255, 230), tag="ann_phase_2")
+                        dpg.add_plot_annotation(label="0", default_value=(3.0, 0.0), offset=(0, -14), color=(255, 255, 255, 230), tag="ann_phase_3")
 
                 # Экран 3: Глаза нейросети (работают в реальном времени только на 1.0x / F8)
                 with dpg.group(tag="view_eyes", show=False):
@@ -346,6 +363,9 @@ def _dashboard_process_entry(db_path_str: str, config_path_str: str, shm_name: s
 
     try:
         while dpg.is_dearpygui_running():
+            if stop_event is not None and stop_event.is_set():
+                dpg.stop_dearpygui()
+                break
             now = time.perf_counter()
 
             # 1. Проверяем появление новой завершённой попытки каждые 0.25 сек -> мгновенное обновление
@@ -383,8 +403,25 @@ def _dashboard_process_entry(db_path_str: str, config_path_str: str, shm_name: s
                             _fit_dense_x(ax, xs)
 
                         pd = data["phase_deaths"]
+                        state["phase_deaths"] = pd
+                        state["episodes"] = xs
+                        state["damages"] = data["damages"]
+                        state["dmg_ma"] = data["dmg_ma"]
+                        state["winrates"] = data["winrates"]
+
+                        total_d = max(1, pd[1] + pd[2] + pd[3])
                         dpg.set_value("series_phases", [[1.0, 2.0, 3.0], [float(pd[1]), float(pd[2]), float(pd[3])]])
+                        for p_idx in (1, 2, 3):
+                            cnt = pd[p_idx]
+                            pct = (cnt / total_d) * 100.0 if (pd[1] + pd[2] + pd[3]) > 0 else 0.0
+                            dpg.configure_item(
+                                f"ann_phase_{p_idx}",
+                                label=f"{cnt} ({pct:.0f}%)",
+                                default_value=(float(p_idx), float(cnt)),
+                            )
                         dpg.fit_axis_data("y_phases")
+                        y_max = max(5.0, float(max(pd.values())) * 1.2)
+                        dpg.set_axis_limits("y_phases", 0.0, y_max)
                         dpg.fit_axis_data("y_loss1")
                         dpg.fit_axis_data("y_loss2")
 
@@ -418,6 +455,48 @@ def _dashboard_process_entry(db_path_str: str, config_path_str: str, shm_name: s
                 except Exception:
                     dpg.set_value("eyes_status", "Ожидание подключения запущенной игры и main.py...")
 
+            # 3. Интерактивные подсказки при наведении курсора на графики и столбцы
+            if state["active_view"] == "Смерти по фазам" and dpg.is_item_hovered("plot_phases"):
+                mx, _ = dpg.get_plot_mouse_pos()
+                pd = state["phase_deaths"]
+                total_d = pd[1] + pd[2] + pd[3]
+                hovered_phase = None
+                for p_idx in (1, 2, 3):
+                    if abs(mx - float(p_idx)) <= 0.35:
+                        hovered_phase = p_idx
+                        break
+                if hovered_phase is not None:
+                    cnt = pd[hovered_phase]
+                    pct = (cnt / total_d) * 100.0 if total_d > 0 else 0.0
+                    dpg.set_value(
+                        "phase_hover_info",
+                        f"Выбрано: Фаза {hovered_phase} — {cnt} смертей ({pct:.1f}% от всех {total_d} поражений)",
+                    )
+                else:
+                    dpg.set_value(
+                        "phase_hover_info",
+                        f"Всего поражений: {total_d} (Фаза 1: {pd[1]} | Фаза 2: {pd[2]} | Фаза 3: {pd[3]})",
+                    )
+
+            elif state["active_view"] == "Прогресс по боссу" and state["episodes"]:
+                hovered_plot = None
+                if dpg.is_item_hovered("plot_dmg"):
+                    hovered_plot = "plot_dmg"
+                elif dpg.is_item_hovered("plot_wr"):
+                    hovered_plot = "plot_wr"
+                if hovered_plot is not None:
+                    mx, _ = dpg.get_plot_mouse_pos()
+                    eps = state["episodes"]
+                    idx = min(range(len(eps)), key=lambda i: abs(eps[i] - mx))
+                    ep_num = int(eps[idx])
+                    dmg_v = state["damages"][idx]
+                    ma_v = state["dmg_ma"][idx]
+                    wr_v = state["winrates"][idx]
+                    dpg.set_value(
+                        "progress_hover_info",
+                        f"Попытка #{ep_num}  |  Урон: {dmg_v:.1f}%  |  Тренд (10): {ma_v:.1f}%  |  WinRate: {wr_v:.1f}%",
+                    )
+
             dpg.render_dearpygui_frame()
     finally:
         for m in (frame_mm, attn_mm):
@@ -442,6 +521,7 @@ class DashboardProcess:
         self.config_path = str(config_path)
         self.shm_name = shm_name
         self._proc: Optional[mp.Process] = None
+        self._stop_event = mp.Event()
 
     def start(self) -> None:
         if not DPG_AVAILABLE:
@@ -449,9 +529,10 @@ class DashboardProcess:
             return
         if self._proc is not None and self._proc.is_alive():
             return
+        self._stop_event.clear()
         self._proc = mp.Process(
             target=_dashboard_process_entry,
-            args=(self.db_path, self.config_path, self.shm_name),
+            args=(self.db_path, self.config_path, self.shm_name, self._stop_event),
             daemon=True,
         )
         self._proc.start()
@@ -459,8 +540,11 @@ class DashboardProcess:
 
     def stop(self) -> None:
         if self._proc is not None and self._proc.is_alive():
-            self._proc.terminate()
+            self._stop_event.set()
             self._proc.join(timeout=1.5)
+            if self._proc.is_alive():
+                self._proc.terminate()
+                self._proc.join(timeout=1.0)
 
 
 if __name__ == "__main__":

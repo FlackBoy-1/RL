@@ -81,22 +81,27 @@ class ImpalaConvSequence(nn.Module):
         x = self.res2(x)
         return x
 class SpatialAttention(nn.Module):
-    """Пространственное внимание: усиливает мелкие снаряды и отдаёт карту для Live X-Ray."""
+    """Пространственное Softmax-внимание: выделяет снаряды/персонажа без вырождения в константу."""
 
-    def __init__(self, channels: int):
+    def __init__(self, channels: int, temperature: float = 0.75):
         super().__init__()
+        self.temperature = float(temperature)
         self.attn_conv = nn.Sequential(
             nn.Conv2d(channels, max(16, channels // 4), kernel_size=1),
-            nn.ReLU(inplace=True),
+            nn.GroupNorm(4, max(16, channels // 4)),
+            nn.SiLU(inplace=True),
             nn.Conv2d(max(16, channels // 4), 1, kernel_size=3, padding=1),
-            nn.Sigmoid(),
         )
 
     def forward(self, feat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # attn_map: (B, 1, H', W') в диапазоне [0, 1]
-        attn_map = self.attn_conv(feat)
-        # Остаточная модуляция: даже при attn=0 сохраняем 50% базового сигнала фона
-        weighted = feat * (0.5 + 0.5 * attn_map)
+        b, _, h, w = feat.shape
+        logits = self.attn_conv(feat).float() / self.temperature
+        # Пространственный Softmax по всем 9x16 ячейкам: сумма внимания = 1.0 (не может выродиться в плоскую карту)
+        probs = torch.softmax(logits.view(b, 1, h * w), dim=-1).view(b, 1, h, w)
+        # Нормируем для визуализации и модуляции так, чтобы равномерное внимание = 1/N -> ~0.35, пики -> 1.0
+        attn_map = torch.tanh(probs * (h * w * 0.4)).to(dtype=feat.dtype)
+        # Остаточная модуляция сохраняет 70% общего контекста сцены и усиливает ключевые зоны до 1.15x
+        weighted = feat * (0.70 + 0.45 * attn_map)
         return weighted, attn_map
 
 

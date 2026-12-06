@@ -72,7 +72,8 @@ namespace CupheadRLBridge
                         if (!ReadExact(stream, body, length)) break;
 
                         string json = Encoding.UTF8.GetString(body);
-                        string reply = ProcessMessage(json);
+                        bool sentTelemetry = false;
+                        string reply = ProcessMessage(json, out sentTelemetry);
                         if (reply != null)
                         {
                             byte[] outBytes = Encoding.UTF8.GetBytes(reply);
@@ -84,6 +85,18 @@ namespace CupheadRLBridge
                             stream.Write(outHeader, 0, 4);
                             stream.Write(outBytes, 0, outBytes.Length);
                             stream.Flush();
+
+                            if (sentTelemetry)
+                            {
+                                lock (Plugin.StateLock)
+                                {
+                                    Plugin.State.PendingBossDamage = 0f;
+                                    Plugin.State.PendingMinionDamage = 0f;
+                                    Plugin.State.PendingDamageTaken = 0;
+                                    Plugin.State.PendingParries = 0;
+                                    Plugin.State.PendingPhaseChange = false;
+                                }
+                            }
                         }
                     }
                 }
@@ -117,8 +130,9 @@ namespace CupheadRLBridge
             }
             return true;
         }
-        private string ProcessMessage(string json)
+        private string ProcessMessage(string json, out bool isTelemetryReply)
         {
+            isTelemetryReply = false;
             string msgType = ExtractString(json, "type");
             if (msgType == "init")
                 return null;
@@ -144,16 +158,25 @@ namespace CupheadRLBridge
                             Plugin.State.BestReward = epRew;
                     }
                 }
+                return "{\"type\":\"ack\",\"cmd\":\"action\",\"ok\":true}";
+            }
+
+            if (msgType == "query")
+            {
+                isTelemetryReply = true;
                 return BuildTelemetryJson();
             }
 
             if (msgType == "reset")
             {
+                int attempt = ExtractInt(json, "attempt", -1);
                 lock (Plugin.StateLock)
                 {
                     Plugin.State.EpisodeDone = false;
                     Plugin.State.EpisodeWon = false;
                     Plugin.State.EpisodeActive = false;
+                    if (attempt >= 0)
+                        Plugin.State.AttemptCount = attempt;
                 }
                 MainThreadDispatcher.Enqueue(() => GameControl.RestartEpisode());
                 return "{\"type\":\"ack\",\"cmd\":\"reset\",\"ok\":true}";
@@ -172,6 +195,14 @@ namespace CupheadRLBridge
             if (msgType == "teleport")
             {
                 string boss = ExtractString(json, "boss_name");
+                int attempt = ExtractInt(json, "attempt", -1);
+                if (attempt >= 0)
+                {
+                    lock (Plugin.StateLock)
+                    {
+                        Plugin.State.AttemptCount = attempt;
+                    }
+                }
                 MainThreadDispatcher.Enqueue(() => GameControl.TeleportToBoss(boss));
                 return "{\"type\":\"ack\",\"cmd\":\"teleport\",\"ok\":true}";
             }
@@ -186,11 +217,9 @@ namespace CupheadRLBridge
                 RLState s = Plugin.State;
                 float bossPct = s.BossHpMax > 0f ? (s.BossHpCurrent / s.BossHpMax) * 100f : 0f;
 
-                bool isInLevel = Level.Current != null;
-                bool isPaused = (PauseManager.state == PauseManager.State.Paused);
                 string res = string.Format(
                     CultureInfo.InvariantCulture,
-                    "{{\"type\":\"telemetry\",\"hero_hp\":{0},\"super_meter\":{1:F2},\"is_grounded\":{2},\"scene\":\"{3}\",\"level_mode\":\"{4}\",\"phase\":{5},\"boss_hp_percent\":{6:F3},\"boss_damage\":{7:F3},\"minion_damage\":{8:F3},\"damage_taken\":{9},\"parries\":{10},\"phase_change\":{11},\"episode_active\":{12},\"episode_done\":{13},\"episode_won\":{14},\"manual_exit\":{15},\"in_level\":{16},\"is_paused\":{17},\"actual_time_scale\":{18:F2},\"attempt_id\":{19}}}",
+                    "{{\"type\":\"telemetry\",\"hero_hp\":{0},\"super_meter\":{1:F2},\"is_grounded\":{2},\"scene\":\"{3}\",\"level_mode\":\"{4}\",\"phase\":{5},\"boss_hp_percent\":{6:F3},\"boss_damage\":{7:F3},\"minion_damage\":{8:F3},\"damage_taken\":{9},\"parries\":{10},\"phase_change\":{11},\"episode_active\":{12},\"episode_done\":{13},\"episode_won\":{14},\"manual_exit\":{15},\"in_level\":{16},\"is_paused\":{17},\"actual_time_scale\":{18:F2},\"attempt_id\":{19},\"episode_timer\":{20:F2}}}",
                     s.PlayerHp, s.SuperMeter, s.IsGrounded ? "true" : "false",
                     s.SceneName, s.LevelMode, s.BossPhase, bossPct,
                     s.PendingBossDamage, s.PendingMinionDamage, s.PendingDamageTaken,
@@ -199,18 +228,13 @@ namespace CupheadRLBridge
                     s.EpisodeDone ? "true" : "false",
                     s.EpisodeWon ? "true" : "false",
                     s.ManualExit ? "true" : "false",
-                    isInLevel ? "true" : "false",
-                    isPaused ? "true" : "false",
-                    Time.timeScale,
-                    s.AttemptCount
+                    s.IsInLevel ? "true" : "false",
+                    s.IsPaused ? "true" : "false",
+                    s.ActualTimeScale,
+                    s.AttemptCount,
+                    s.EpisodeTimer
                 );
 
-                // Сбрасываем накопленные за шаг события после чтения
-                s.PendingBossDamage = 0f;
-                s.PendingMinionDamage = 0f;
-                s.PendingDamageTaken = 0;
-                s.PendingParries = 0;
-                s.PendingPhaseChange = false;
                 return res;
             }
         }
@@ -308,11 +332,19 @@ namespace CupheadRLBridge
             MainThreadDispatcher.Flush();
         }
 
+        private volatile bool _capturing = true;
+
         private System.Collections.IEnumerator CaptureLoop()
         {
-            while (true)
+            while (_capturing)
             {
                 yield return new WaitForEndOfFrame();
+                if (!_capturing) break;
+                if (PauseManager.state == PauseManager.State.Paused) continue;
+                lock (Plugin.StateLock)
+                {
+                    if (!Plugin.State.EpisodeActive && Level.Current == null) continue;
+                }
                 try
                 {
                     Camera cam = Camera.main;
@@ -330,11 +362,12 @@ namespace CupheadRLBridge
                         RenderTexture.active = prevActive;
 
                         byte[] raw = _tex.GetRawTextureData();
-                        if (raw != null && raw.Length == FrameBytes && _pView != IntPtr.Zero)
+                        IntPtr view = _pView;
+                        if (_capturing && raw != null && raw.Length == FrameBytes && view != IntPtr.Zero)
                         {
+                            Marshal.Copy(raw, 0, new IntPtr(view.ToInt64() + HeaderBytes), FrameBytes);
                             _frameCounter++;
-                            Marshal.WriteInt32(_pView, 0, _frameCounter);
-                            Marshal.Copy(raw, 0, new IntPtr(_pView.ToInt64() + HeaderBytes), FrameBytes);
+                            Marshal.WriteInt32(view, 0, _frameCounter);
                         }
                     }
                 }
@@ -344,8 +377,13 @@ namespace CupheadRLBridge
 
         private void OnDestroy()
         {
-            if (_pView != IntPtr.Zero) UnmapViewOfFile(_pView);
-            if (_hMap != IntPtr.Zero) CloseHandle(_hMap);
+            _capturing = false;
+            IntPtr view = _pView;
+            _pView = IntPtr.Zero;
+            if (view != IntPtr.Zero) UnmapViewOfFile(view);
+            IntPtr hMap = _hMap;
+            _hMap = IntPtr.Zero;
+            if (hMap != IntPtr.Zero) CloseHandle(hMap);
             if (_rt != null) Destroy(_rt);
             if (_tex != null) Destroy(_tex);
         }
@@ -377,7 +415,9 @@ namespace CupheadRLBridge
     public static class BotInputHelper
     {
         private static readonly System.Collections.Generic.Dictionary<int, int> _lastDownFrame = new System.Collections.Generic.Dictionary<int, int>();
-        private static readonly System.Collections.Generic.Dictionary<int, bool> _prevHeld = new System.Collections.Generic.Dictionary<int, bool>();
+        private static readonly System.Collections.Generic.Dictionary<int, int> _lastUpFrame = new System.Collections.Generic.Dictionary<int, int>();
+        private static readonly System.Collections.Generic.Dictionary<int, bool> _prevHeldDown = new System.Collections.Generic.Dictionary<int, bool>();
+        private static readonly System.Collections.Generic.Dictionary<int, bool> _prevHeldUp = new System.Collections.Generic.Dictionary<int, bool>();
 
         public static bool IsBotButtonHeld(int actionId)
         {
@@ -393,7 +433,7 @@ namespace CupheadRLBridge
         {
             bool held = IsBotButtonHeld(actionId);
             bool prev = false;
-            _prevHeld.TryGetValue(actionId, out prev);
+            _prevHeldDown.TryGetValue(actionId, out prev);
 
             int curFrame = Time.frameCount;
             int triggeredFrame = -1;
@@ -401,16 +441,40 @@ namespace CupheadRLBridge
 
             if (held && !prev)
             {
-                _prevHeld[actionId] = true;
+                _prevHeldDown[actionId] = true;
                 _lastDownFrame[actionId] = curFrame;
                 return true;
             }
             if (!held)
             {
-                _prevHeld[actionId] = false;
+                _prevHeldDown[actionId] = false;
             }
             // Если GetButtonDown вызывается несколько раз в одном кадре Unity — возвращаем true весь этот кадр
             return held && triggeredFrame == curFrame;
+        }
+
+        public static bool IsBotButtonUp(int actionId)
+        {
+            bool held = IsBotButtonHeld(actionId);
+            bool prev = false;
+            _prevHeldUp.TryGetValue(actionId, out prev);
+
+            int curFrame = Time.frameCount;
+            int releasedFrame = -1;
+            _lastUpFrame.TryGetValue(actionId, out releasedFrame);
+
+            if (!held && prev)
+            {
+                _prevHeldUp[actionId] = false;
+                _lastUpFrame[actionId] = curFrame;
+                return true;
+            }
+            if (held)
+            {
+                _prevHeldUp[actionId] = true;
+            }
+            // Если GetButtonUp вызывается несколько раз в одном кадре Unity — возвращаем true весь этот кадр
+            return !held && releasedFrame == curFrame;
         }
     }
 
@@ -479,7 +543,7 @@ namespace CupheadRLBridge
                     bool botControl = (Plugin.State.Mode == BridgeMode.TRAIN && Plugin.State.EpisodeActive);
                     if (botControl && Level.Current != null && Level.Current.Started && !Level.Current.Ending)
                     {
-                        __result = !BotInputHelper.IsBotButtonHeld(actionId);
+                        __result = BotInputHelper.IsBotButtonUp(actionId);
                         return;
                     }
                 }

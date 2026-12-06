@@ -154,6 +154,11 @@ class RecurrentSACTrainer:
                 head.mu.zero_()
                 head.nu.fill_(1.0)
                 head.sigma.fill_(1.0)
+        self.encoder_opt.zero_grad(set_to_none=True)
+        self.actor_opt.zero_grad(set_to_none=True)
+        self.critic_opt.zero_grad(set_to_none=True)
+        self.alpha_opt.zero_grad(set_to_none=True)
+        self.scaler = torch.amp.GradScaler("cuda", enabled=(self.device.type == "cuda"))
         self.update_steps = 0
 
     def _load_config(self) -> None:
@@ -221,20 +226,9 @@ class RecurrentSACTrainer:
     def _compute_expected_q_and_entropy(
         self, features: torch.Tensor, critic_net: TwinQCritic, level_mode: str, use_denorm: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Точное математическое ожидание V(s) = E_a[Q(s,a) - alpha * log pi(a|s)] по осям."""
         probs_list, log_probs_list = self.actor.evaluate_probs(features, level_mode=level_mode)
-        num_axes = len(probs_list)
-
-        # Совместная энтропия факторизованной политики: сумма энтропий по каждой оси
         entropy = sum(-(p * lp).sum(dim=-1, keepdim=True) for p, lp in zip(probs_list, log_probs_list))
-
-        # Сэмплируем текущее действие политики для оценки Q(s, a_pi)
-        act_pi, _, _ = self.actor.sample(features, level_mode=level_mode, deterministic=False)
-        if use_denorm:
-            q1, q2 = critic_net.forward_denorm(features, act_pi, level_mode=level_mode)
-        else:
-            q1, q2 = critic_net(features, act_pi, level_mode=level_mode)
-
+        q1, q2 = critic_net.forward_probs(features, probs_list)
         min_q = torch.min(q1, q2)
         return min_q, entropy
 
@@ -284,9 +278,7 @@ class RecurrentSACTrainer:
             v_next = next_q_denorm + self.alpha * next_ent
             y_target = rew_train + self.gamma * (1.0 - done_train) * v_next
 
-        # Обновляем статистики PopArt по реальным целевым значениям Беллмана
-        self.critic.q1_head.update_stats(y_target)
-        self.critic.q2_head.update_stats(y_target)
+        # Нормализуем целевые значения Беллмана в текущей шкале PopArt (обновление статистик — в конце шага)
         y_norm_q1 = self.critic.q1_head.normalize(y_target)
         y_norm_q2 = self.critic.q2_head.normalize(y_target)
 
@@ -297,22 +289,26 @@ class RecurrentSACTrainer:
         q1_pred, q2_pred = self.critic(feat, act_train, level_mode=level_mode)
         critic_loss = F.mse_loss(q1_pred, y_norm_q1) + F.mse_loss(q2_pred, y_norm_q2)
 
-        # Вспомогательный лосс Inverse Dynamics на соседних шагах (t -> t+1)
         inv_loss = torch.tensor(0.0, device=self.device)
         if z_emb.shape[1] >= 2 and not self._cnn_frozen:
             inv_logits = self.encoder.inverse_dynamics(z_emb[:, :-1], z_emb[:, 1:])
-            num_axes = len(inv_logits)
-            for ax in range(num_axes):
+            active_axes = 3 if level_mode.lower() == "plane" else len(inv_logits)
+            for ax in range(active_axes):
                 logits_ax = inv_logits[ax].reshape(-1, inv_logits[ax].shape[-1]).float()
                 target_ax = act_train[:, :-1, ax].reshape(-1).long()
                 inv_loss = inv_loss + F.cross_entropy(logits_ax, target_ax)
-            inv_loss = inv_loss / num_axes
+            inv_loss = inv_loss / active_axes
 
-        total_critic_loss = critic_loss + self.inv_dyn_weight * inv_loss
+        total_enc_critic_loss = critic_loss + self.inv_dyn_weight * inv_loss
+        if not torch.isfinite(total_enc_critic_loss):
+            self.encoder_opt.zero_grad(set_to_none=True)
+            self.critic_opt.zero_grad(set_to_none=True)
+            return {}
 
         self.encoder_opt.zero_grad(set_to_none=True)
         self.critic_opt.zero_grad(set_to_none=True)
-        self.scaler.scale(total_critic_loss).backward()
+        self.scaler.scale(total_enc_critic_loss).backward()
+
         self.scaler.unscale_(self.encoder_opt)
         self.scaler.unscale_(self.critic_opt)
         nn.utils.clip_grad_norm_(self.encoder.parameters(), self.grad_clip)
@@ -326,6 +322,10 @@ class RecurrentSACTrainer:
             feat_det, self.critic, level_mode=level_mode, use_denorm=True
         )
         actor_loss = -(q_pi_denorm + self.alpha * ent_pi).mean()
+        if not torch.isfinite(actor_loss):
+            self.actor_opt.zero_grad(set_to_none=True)
+            self.scaler.update()
+            return {}
 
         self.actor_opt.zero_grad(set_to_none=True)
         self.scaler.scale(actor_loss).backward()
@@ -336,11 +336,18 @@ class RecurrentSACTrainer:
 
         target_ent = self.target_entropy_plane if level_mode.lower() == "plane" else self.target_entropy_ground
         alpha_loss = (self.log_alpha * (ent_pi.detach() - target_ent)).mean()
-        self.alpha_opt.zero_grad(set_to_none=True)
-        alpha_loss.backward()
-        self.alpha_opt.step()
+        if torch.isfinite(alpha_loss):
+            self.alpha_opt.zero_grad(set_to_none=True)
+            alpha_loss.backward()
+            self.alpha_opt.step()
+            with torch.no_grad():
+                self.log_alpha.clamp_(-5.0, 1.5)
 
-        # 6. Мягкое обновление целевых сетей (Polyak averaging)
+        # 6. Обновляем статистики PopArt после согласованного шага Critic и Actor (инвариантность выхода сохраняется)
+        self.critic.q1_head.update_stats(y_target)
+        self.critic.q2_head.update_stats(y_target)
+
+        # 7. Мягкое обновление целевых сетей (Polyak averaging)
         self._soft_update(self.encoder, self.target_encoder)
         self._soft_update(self.critic, self.target_critic)
         self.update_steps += 1
@@ -357,12 +364,27 @@ class RecurrentSACTrainer:
             "combat_share_pct": float(batch["combat_share_pct"]) if "combat_share_pct" in batch else 0.0,
             "batch_mean_rew": float(rew_train.mean().item()),
         }
+
     @torch.no_grad()
     def _soft_update(self, src: nn.Module, dst: nn.Module) -> None:
         for p_src, p_dst in zip(src.parameters(), dst.parameters()):
             p_dst.data.mul_(1.0 - self.tau).add_(p_src.data, alpha=self.tau)
+        for (name, b_src), (_, b_dst) in zip(src.named_buffers(), dst.named_buffers()):
+            if name.endswith(("mu", "nu", "sigma")):
+                b_dst.copy_(b_src)
+
+    def has_nan_weights(self) -> bool:
+        """Проверяет, не попали ли NaN/Inf в параметры моделей."""
+        for net in (self.encoder, self.actor, self.critic):
+            for p in net.parameters():
+                if not torch.isfinite(p).all():
+                    return True
+        return not torch.isfinite(self.log_alpha).all()
 
     def save_checkpoint(self, path: str | Path, extra_meta: Optional[Dict[str, Any]] = None) -> None:
+        if self.has_nan_weights():
+            print(f"[Trainer] ОТМЕНА сохранения {path}: обнаружены NaN в весах модели!")
+            return
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         payload = {

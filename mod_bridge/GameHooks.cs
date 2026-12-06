@@ -105,8 +105,9 @@ namespace CupheadRLBridge
             if (damage <= 0f) return;
             lock (Plugin.StateLock)
             {
-                // Разница между общим уроном игрока и уроном в Timeline босса = урон по миньонам
-                if (Plugin.State.PendingBossDamage <= 0.001f)
+                // OnDealDamage вызывается на каждый хит отдельно; вычитаем долю, уже учтённую в Timeline
+                float extraMinionDmg = damage - Plugin.State.PendingBossDamage;
+                if (extraMinionDmg > 0.001f && Plugin.State.PendingBossDamage <= 0.001f)
                     Plugin.State.PendingMinionDamage += damage;
             }
         }
@@ -161,6 +162,7 @@ namespace CupheadRLBridge
             {
                 lock (Plugin.StateLock)
                 {
+                    Plugin.State.IsInLevel = false;
                     if (Plugin.State.EpisodeActive && !Plugin.State.EpisodeDone)
                         Plugin.State.ManualExit = true;
                     Plugin.State.EpisodeActive = false;
@@ -171,10 +173,13 @@ namespace CupheadRLBridge
             PlayerStatsManager stats = __instance.player != null ? __instance.player.stats : null;
             lock (Plugin.StateLock)
             {
+                Plugin.State.IsInLevel = true;
                 Plugin.State.IsGrounded = __instance.Grounded;
                 Plugin.State.SceneName = lvl.CurrentLevel.ToString();
                 Plugin.State.LevelMode = lvl.playerMode.ToString();
                 Plugin.State.EpisodeActive = lvl.Started && !lvl.Ending;
+                if (lvl.LevelTime > 0f)
+                    Plugin.State.EpisodeTimer = lvl.LevelTime;
 
                 if (stats != null)
                 {

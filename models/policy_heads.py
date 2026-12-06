@@ -112,7 +112,8 @@ class MultiDiscreteActor(nn.Module):
 
         for logits in logits_list:
             # Считаем распределения в FP32 для точного log_softmax
-            dist = Categorical(logits=logits.float())
+            safe_logits = torch.nan_to_num(logits.float(), nan=0.0, posinf=10.0, neginf=-10.0)
+            dist = Categorical(logits=safe_logits)
             if deterministic:
                 act = torch.argmax(logits, dim=-1)
             else:
@@ -174,6 +175,19 @@ class TwinQCritic(nn.Module):
             pad = torch.zeros(*vec.shape[:-1], 12 - vec.shape[-1], device=vec.device, dtype=vec.dtype)
             vec = torch.cat([vec, pad], dim=-1)
         return vec
+
+    def forward_probs(
+        self, features: torch.Tensor, probs_list: list[torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Дифференцируемый проход критика по распределению вероятностей политики (для обучения Actor)."""
+        vec = torch.cat([p.float() for p in probs_list], dim=-1)
+        if vec.shape[-1] < 12:
+            pad = torch.zeros(*vec.shape[:-1], 12 - vec.shape[-1], device=vec.device, dtype=vec.dtype)
+            vec = torch.cat([vec, pad], dim=-1)
+        inp = torch.cat([features.float(), vec], dim=-1)
+        q1 = self.q1_head(self.q1_trunk(inp))
+        q2 = self.q2_head(self.q2_trunk(inp))
+        return self.q1_head.denormalize(q1), self.q2_head.denormalize(q2)
 
     def forward(
         self, features: torch.Tensor, actions: torch.Tensor, level_mode: str = "Level"

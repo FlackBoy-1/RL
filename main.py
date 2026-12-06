@@ -121,11 +121,37 @@ class MetricsLogger:
 class SmartCheckpointManager:
     """Умное сохранение лучших моделей: best_damage.pt (до первых побед) и best_winrate.pt."""
 
-    def __init__(self, save_dir: str | Path = "checkpoints"):
+    def __init__(
+        self,
+        save_dir: str | Path = "checkpoints",
+        save_best_damage: bool = True,
+        save_best_winrate: bool = True,
+    ):
         self.save_dir = Path(save_dir)
         self.save_dir.mkdir(parents=True, exist_ok=True)
+        self.save_best_damage = bool(save_best_damage)
+        self.save_best_winrate = bool(save_best_winrate)
         self.best_damage_pct: float = 0.0
         self.best_winrate: float = 0.0
+
+    def sync_from_db(self, db_path: str | Path, ckpt_meta: Optional[dict[str, Any]] = None) -> None:
+        """Восстанавливает рекорды урона и WinRate из metrics.db и метаданных чекпоинта при рестарте."""
+        if ckpt_meta:
+            self.best_damage_pct = max(self.best_damage_pct, float(ckpt_meta.get("damage_dealt_pct", 0.0)))
+            self.best_winrate = max(self.best_winrate, float(ckpt_meta.get("winrate", 0.0)))
+        p = Path(db_path)
+        if not p.exists():
+            return
+        try:
+            with sqlite3.connect(p) as conn:
+                r_dmg = conn.execute("SELECT MAX(100.0 - boss_hp_left) FROM episodes WHERE mode = 'train'").fetchone()
+                r_wr = conn.execute("SELECT MAX(winrate) FROM episodes WHERE mode = 'train' AND episode >= 10").fetchone()
+                if r_dmg and r_dmg[0] is not None:
+                    self.best_damage_pct = max(self.best_damage_pct, float(r_dmg[0]))
+                if r_wr and r_wr[0] is not None:
+                    self.best_winrate = max(self.best_winrate, float(r_wr[0]))
+        except Exception as ex:
+            print(f"[CheckpointMgr] Предупреждение чтения рекордов из БД: {ex}")
 
     def update(
         self,
@@ -138,21 +164,26 @@ class SmartCheckpointManager:
         saved: list[str] = []
         damage_dealt_pct = max(0.0, 100.0 - boss_hp_left_pct)
         meta = {
-            "episode": episode,
-            "total_steps": total_steps,
-            "winrate": winrate,
-            "damage_dealt_pct": damage_dealt_pct,
+            "episode": int(episode),
+            "total_steps": int(total_steps),
+            "winrate": float(winrate),
+            "damage_dealt_pct": float(damage_dealt_pct),
         }
 
-        if damage_dealt_pct > self.best_damage_pct + 0.5:
+        if self.save_best_damage and damage_dealt_pct > self.best_damage_pct + 0.5:
             self.best_damage_pct = damage_dealt_pct
             trainer.save_checkpoint(self.save_dir / "best_damage.pt", extra_meta=meta)
             saved.append(f"best_damage.pt ({damage_dealt_pct:.1f}% урона)")
 
-        if winrate > self.best_winrate and episode >= 10:
+        if self.save_best_winrate and winrate > self.best_winrate and episode >= 10:
             self.best_winrate = winrate
             trainer.save_checkpoint(self.save_dir / "best_winrate.pt", extra_meta=meta)
             saved.append(f"best_winrate.pt (WR {winrate * 100:.1f}%)")
+
+        if episode > 0 and episode % 150 == 0:
+            milestone_name = f"ep_{episode:04d}.pt"
+            trainer.save_checkpoint(self.save_dir / milestone_name, extra_meta=meta)
+            saved.append(milestone_name)
 
         if episode % 25 == 0:
             trainer.save_checkpoint(self.save_dir / "latest.pt", extra_meta=meta)
@@ -185,12 +216,15 @@ class AsyncRLRunner:
             print(f"[Init] Загружен чекпоинт {checkpoint} | meta={self._ckpt_meta}")
 
         buf_cap = int(self.hot_cfg.get_nested("buffer", "max_size") or 180_000)
-        seq_len = int(self.hot_cfg.get_nested("training", "seq_len") or 20)
+        seq_len = int(self.hot_cfg.get_nested("buffer", "sequence_length") or self.hot_cfg.get_nested("training", "seq_len") or 20)
         jpeg_q = int(self.hot_cfg.get_nested("buffer", "jpeg_quality") or 85)
 
         self.buffer = SequenceReplayBuffer(capacity=buf_cap, seq_len=seq_len, jpeg_quality=jpeg_q)
-        self.ckpt_mgr = SmartCheckpointManager("checkpoints")
+        save_best_dmg = bool(self.hot_cfg.get_nested("checkpoints", "save_best_damage") if self.hot_cfg.get_nested("checkpoints", "save_best_damage") is not None else True)
+        save_best_wr = bool(self.hot_cfg.get_nested("checkpoints", "save_best_winrate") if self.hot_cfg.get_nested("checkpoints", "save_best_winrate") is not None else True)
+        self.ckpt_mgr = SmartCheckpointManager("checkpoints", save_best_damage=save_best_dmg, save_best_winrate=save_best_wr)
         self.metrics_db = MetricsLogger("metrics.db")
+        self.ckpt_mgr.sync_from_db(self.metrics_db.db_path, self._ckpt_meta)
 
         self.guard = HardwareGuard(
             config_path,
@@ -207,6 +241,7 @@ class AsyncRLRunner:
 
         self._stop_event = threading.Event()
         self._gpu_lock = threading.Lock()
+        self._is_resetting = False
         self._current_level_mode = "Level"
         self._batch_scale = 1.0
         self._last_learner_metrics: dict[str, float] = {}
@@ -227,9 +262,12 @@ class AsyncRLRunner:
                 print(f"\n[Learner] Буфер прогрет ({len(self.buffer)} шагов)! Запускаю градиентное обучение на {self.trainer.device}...\n")
                 started_msg = True
 
-            # Защита от переобучения: не больше 1 градиентного обновления на каждые 2 новых шага в игре
             if self.trainer.update_steps * 2 >= len(self.buffer):
                 time.sleep(0.03)
+                continue
+
+            if self._is_resetting:
+                time.sleep(0.06)
                 continue
 
             eff_batch = max(4, int(batch_size * self._batch_scale))
@@ -249,8 +287,7 @@ class AsyncRLRunner:
                 print(f"[Learner] Предупреждение шага обучения: {ex}")
                 time.sleep(0.1)
 
-            # Пауза 25 мс освобождает GIL и GPU для мгновенного инференса Actor и рестартов
-            time.sleep(0.025)
+            time.sleep(0.002)
 
     def run_train(self, max_episodes: int = 5000) -> None:
         warmup_steps = int(self.hot_cfg.get_nested("training", "warmup_steps") or 2000)
@@ -295,28 +332,52 @@ class AsyncRLRunner:
                     return
                 print("[Train] Игра обнаружена! Подключаюсь к BridgeServer...")
 
+        # Запрещаем Windows гасить экран и уходить в автоблокировку во время обучения
+        if sys.platform == "win32" and not self.dry_run:
+            try:
+                import ctypes
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000002)
+            except Exception:
+                pass
+
+        last_ep = start_ep
+        last_wr = float(self._ckpt_meta.get("winrate", 0.0))
+
         try:
             waiting_for_battle = False
             for ep in range(start_ep + 1, start_ep + max_episodes + 1):
                 if self._stop_event.is_set():
                     break
 
+                if sys.platform == "win32" and not self.dry_run and ep % 10 == 0:
+                    try:
+                        import ctypes
+                        ctypes.windll.user32.mouse_event(0x0001, 0, 0, 0, 0)
+                    except Exception:
+                        pass
+
                 if waiting_for_battle and not self.dry_run:
                     print("[Train] Пауза: вы вышли из боя в меню/на карту. Зайдите на любого босса для продолжения...")
                     while not self._stop_event.is_set():
                         self.env._run_coro(self.env.client.send_action({"horizontal": 0, "vertical": 0, "jump_parry": 0, "special": 0}))
-                        t_msg = self.env._run_coro(self.env.client.read_message()) or {}
+                        self.env._run_coro(self.env.client.read_message())
+                        t_msg = self.env._run_coro(self.env.client.query_telemetry()) or {}
                         if t_msg.get("in_level", False):
                             print("[Train] Бой обнаружен! Возобновляем обучение...")
                             waiting_for_battle = False
                             break
                         time.sleep(0.25)
 
-                obs, info = self.env.reset()
+                self._is_resetting = True
+                try:
+                    obs, info = self.env.reset(options={"attempt": ep - 1})
+                finally:
+                    self._is_resetting = False
                 self._current_level_mode = info.get("level_mode", "Level")
                 hidden = self.trainer.encoder.init_hidden(1, self.trainer.device)
                 done = False
                 ep_steps = 0
+                max_ep_timer = 0.0
                 ep_start_t = time.perf_counter()
 
                 while not done and not self._stop_event.is_set():
@@ -347,6 +408,9 @@ class AsyncRLRunner:
                         )
 
                     next_obs, reward, term, trunc, step_info = self.env.step(action)
+                    cur_t = float(step_info.get("episode_timer", 0.0))
+                    if cur_t > max_ep_timer:
+                        max_ep_timer = cur_t
                     actual_spd = float(step_info.get("telemetry", {}).get("actual_time_scale", last_applied_ts))
                     if actual_spd <= 1.15:
                         self._attn_mm[0] = 1
@@ -359,8 +423,9 @@ class AsyncRLRunner:
                         waiting_for_battle = True
                         break
 
+                    cur_rgb = np.transpose(obs["frames"][-3:], (1, 2, 0))
                     self.buffer.add(
-                        latest_rgb=step_info["latest_rgb"],
+                        latest_rgb=cur_rgb,
                         hud=obs["hud"],
                         action=action,
                         reward=reward,
@@ -373,7 +438,12 @@ class AsyncRLRunner:
                     recent_latencies.append(step_info["step_latency_ms"])
 
                     if self.hot_cfg.reload():
-                        pass
+                        self.guard._load_config()
+                        self.env.rewards._load_config()
+                        new_max_ts = float(self.hot_cfg.get_nested("hardware_guard", "time_scale_control", "max_multiplier") or 4.0)
+                        if last_applied_ts > new_max_ts and not self.dry_run:
+                            last_applied_ts = new_max_ts
+                            self.env.set_time_scale(last_applied_ts)
 
                 # Пропускаем технические 1-шаговые обрывки перезагрузки сцены
                 if ep_steps < 2:
@@ -393,8 +463,14 @@ class AsyncRLRunner:
                 phase_reached = int(tel_end.get("phase", 1))
                 ep_dur = max(0.05, time.perf_counter() - ep_start_t)
                 sps = ep_steps / ep_dur
+                end_timer = float(tel_end.get("episode_timer", 0.0))
+                final_timer = max(max_ep_timer, end_timer)
+                ingame_sec = final_timer if final_timer > 0.0 else (ep_steps / 60.0)
+                ingame_sps = ep_steps / max(0.05, ingame_sec)
                 lm = self._last_learner_metrics
 
+                last_ep = ep
+                last_wr = wr
                 saved_notes = self.ckpt_mgr.update(self.trainer, boss_left, wr, ep, total_steps)
                 self.metrics_db.log_episode({
                     "mode": "train",
@@ -423,10 +499,11 @@ class AsyncRLRunner:
 
                 status = "WIN!" if won else f"BossHP: {boss_left:5.1f}%"
                 save_str = f" | SAVED: {', '.join(saved_notes)}" if saved_notes else ""
+                f8_tag = " [F8]" if actual_spd + 0.15 < last_applied_ts else ""
                 print(
-                    f"Ep {ep:04d} | Steps: {total_steps:7d} (+{ep_steps:3d}, {ep_dur:4.1f}s, {sps:4.1f}Hz) | {status} | "
+                    f"Ep {ep:04d} | Steps: {total_steps:7d} (+{ep_steps:3d}, {ingame_sec:4.1f}s, {sps:4.1f}Hz / {ingame_sps:4.1f}Hz-ig) | {status} | "
                     f"Rew: {ep_rew:6.2f} | Lat(p95): {p95:4.1f}ms | RAM: {ram_st['compressed_mb']:.1f}MB | "
-                    f"Speed: {last_applied_ts:.1f}x{save_str}"
+                    f"Speed: {actual_spd:.1f}x{f8_tag}{save_str}"
                 )
                 if ep % 10 == 0 and lm:
                     print(
@@ -437,9 +514,28 @@ class AsyncRLRunner:
         except KeyboardInterrupt:
             print("\n[Train] Остановка пользователем (Ctrl+C)...")
         finally:
+            if sys.platform == "win32" and not self.dry_run:
+                try:
+                    import ctypes
+                    ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+                except Exception:
+                    pass
             self._stop_event.set()
             learner_thread.join(timeout=2.0)
-            self.trainer.save_checkpoint("checkpoints/latest.pt", extra_meta={"total_steps": total_steps})
+            self.trainer.save_checkpoint(
+                "checkpoints/latest.pt",
+                extra_meta={
+                    "episode": int(last_ep),
+                    "total_steps": int(total_steps),
+                    "winrate": float(last_wr),
+                    "damage_dealt_pct": float(self.ckpt_mgr.best_damage_pct),
+                },
+            )
+            try:
+                self._attn_mm[0] = 0
+                self._attn_mm.close()
+            except Exception:
+                pass
             self.env.close()
             self.guard.shutdown()
     def run_eval(self, num_episodes: int = 20) -> None:

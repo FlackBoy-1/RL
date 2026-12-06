@@ -140,12 +140,12 @@ class SequenceReplayBuffer:
         if ep_first < 0:
             return False
 
-        # Все шаги последовательности (кроме самого последнего next_obs) должны быть из одного эпизода
-        for offset in range(1, self.seq_len):
+        # Все шаги последовательности (включая последний next_obs при offset == seq_len) должны быть из одного эпизода
+        for offset in range(1, self.seq_len + 1):
             pos = (start_idx + offset) % self._size
             if self._episode_ids[pos] != ep_first:
                 return False
-            # Внутри последовательности не должно быть преждевременного done
+            # Внутри последовательности (до последнего перехода) не должно быть преждевременного done
             prev_pos = (start_idx + offset - 1) % self._size
             if self._dones[prev_pos]:
                 return False

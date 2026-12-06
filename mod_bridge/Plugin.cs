@@ -22,6 +22,9 @@ namespace CupheadRLBridge
         public int PlayerHp = 3;
         public float SuperMeter = 0f;
         public bool IsGrounded = true;
+        public bool IsInLevel = false;
+        public bool IsPaused = false;
+        public float ActualTimeScale = 1.0f;
         public string SceneName = "";
         public string LevelMode = "Level"; // Level / Plane / Arcade
 
@@ -93,9 +96,15 @@ namespace CupheadRLBridge
                 }
             }
 
+            bool paused = (PauseManager.state == PauseManager.State.Paused);
+            bool inLevel = (Level.Current != null);
+
             lock (StateLock)
             {
-                if (State.Mode == BridgeMode.TRAIN && PauseManager.state != PauseManager.State.Paused)
+                State.IsPaused = paused;
+                State.IsInLevel = inLevel;
+
+                if (State.Mode == BridgeMode.TRAIN && !paused)
                 {
                     float desiredScale = State.SpeedLocked1x ? 1.0f : State.TargetTimeScale;
                     if (Math.Abs(Time.timeScale - desiredScale) > 0.01f)
@@ -108,6 +117,8 @@ namespace CupheadRLBridge
                     if (Math.Abs(Time.timeScale - 1.0f) > 0.01f)
                         Time.timeScale = 1.0f;
                 }
+
+                State.ActualTimeScale = Time.timeScale;
             }
         }
 
