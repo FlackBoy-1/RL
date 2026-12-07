@@ -90,7 +90,8 @@ class CupheadEnv(gym.Env):
         self.port: int = int(env_cfg.get("bridge_port", 5000))
         sticky_enabled = bool(act_cfg.get("enabled", True))
         self.sticky_prob: float = float(act_cfg.get("horizontal_probability", 0.06)) if sticky_enabled else 0.0
-        self.max_episode_steps: int = int(env_cfg.get("max_episode_steps", 5400))
+        # Минимум 2800 шагов (~140 сек на 20 Hz), чтобы не обрывать долгие 3-фазные бои по таймауту
+        self.max_episode_steps: int = max(2800, int(env_cfg.get("max_episode_steps", 2800)))
         self.step_interval_sec: float = 1.0 / float(env_cfg.get("target_step_hz", 30.0))
 
     def _run_loop(self) -> None:
@@ -173,7 +174,9 @@ class CupheadEnv(gym.Env):
             tel = self._run_coro(self.client.query_telemetry()) or {}
             if self.mock_mode:
                 break
-            if tel.get("episode_active", False) and not tel.get("episode_done", False):
+            cur_timer = float(tel.get("timer", tel.get("episode_timer", 0.0)))
+            in_combat = bool(tel.get("combat_active", False)) or (cur_timer >= 2.0)
+            if tel.get("episode_active", False) and not tel.get("episode_done", False) and in_combat:
                 break
             now = time.perf_counter()
             if now - last_retry >= 6.0:
@@ -181,7 +184,7 @@ class CupheadEnv(gym.Env):
                 last_retry = now
             if now >= deadline:
                 break
-            time.sleep(0.005)
+            time.sleep(0.03)
         self._current_level_mode = str(tel.get("level_mode", "Level"))
         self._start_attempt_id = int(tel.get("attempt_id", 0))
 
@@ -213,35 +216,24 @@ class CupheadEnv(gym.Env):
         cmd["ep_reward"] = round(float(self.rewards.episode_reward), 2)
         neutral = {"horizontal": 0, "vertical": 0, "jump_parry": 0, "special": 0}
 
-        # 1. Применяем действие в C# (сервер отвечает ack)
+        # 1. Применяем действие в C#: сервер дождётся конца рендера кадра и сразу вернёт телеметрию этого тика
         self._run_coro(self.client.send_action(cmd))
-        self._run_coro(self.client.read_message())
+        tel = self._run_coro(self.client.read_message()) or {}
+        if tel.get("type") != "telemetry":
+            tel = self._run_coro(self.client.query_telemetry()) or {}
 
-        # 2. Ждём новый отрендеренный кадр после физического тика
-        fid_before = -1
+        while not self.mock_mode and tel.get("is_paused", False):
+            self._run_coro(self.client.send_action(neutral))
+            tel = self._run_coro(self.client.read_message()) or {}
+            time.sleep(0.1)
+
+        # 2. Забираем отрендеренный кадр из SharedMemory (уже готов после WaitNextFrame в C#)
         if self.mock_mode or self.frame_provider is None:
             frames = np.zeros((12, 144, 256), dtype=np.uint8)
             latest_rgb = self._last_latest_rgb
         else:
-            frames, latest_rgb = self.frame_provider.step(wait_new=True)
+            frames, latest_rgb = self.frame_provider.step(wait_new=False)
             self._last_latest_rgb = latest_rgb
-            fid_before = self.frame_provider._last_frame_id
-
-        # 3. Забираем телеметрию с наградой ПОСЛЕ выполнения действия в тике
-        while True:
-            tel = self._run_coro(self.client.query_telemetry()) or {}
-            if self.mock_mode or not tel.get("is_paused", False):
-                break
-            self._run_coro(self.client.send_action(neutral))
-            self._run_coro(self.client.read_message())
-            time.sleep(0.1)
-
-        if fid_before >= 0 and self.frame_provider is not None and self.frame_provider._mm is not None:
-            import struct
-            fid_after = struct.unpack("<i", self.frame_provider._mm[:4])[0]
-            if fid_after - fid_before > 1 and (t0 - getattr(self, "_last_drift_warn", 0.0)) >= 5.0:
-                self._last_drift_warn = t0
-                print(f"[Env] Предупреждение: дрейф кадров за query ({fid_after - fid_before} тиков)")
 
         self._current_level_mode = str(tel.get("level_mode", self._current_level_mode))
         reward = self.rewards.compute(tel)
@@ -255,12 +247,9 @@ class CupheadEnv(gym.Env):
         if terminated:
             self.rewards.record_episode_result(won)
 
-        # В EVAL выравниваем частоту принятия решений под target_step_hz (без 60 Hz джиттера)
-        if self.mode == "eval" and not self.mock_mode:
-            elapsed = time.perf_counter() - t0
-            if elapsed < self.step_interval_sec:
-                time.sleep(self.step_interval_sec - elapsed)
+        # Выравнивание частоты 20 Hz выполняется по полному циклу шага в main.py (включая GPU-инференс)
 
+        applied_act = [cmd["horizontal"], cmd["vertical"], cmd["jump_parry"], cmd["special"]]
         latency_ms = (time.perf_counter() - t0) * 1000.0
         obs = {"frames": frames, "hud": self._extract_hud(tel)}
         info = {
@@ -274,6 +263,7 @@ class CupheadEnv(gym.Env):
             "episode_timer": float(tel.get("timer", tel.get("episode_timer", 0.0))),
             "step_latency_ms": latency_ms,
             "latest_rgb": latest_rgb,
+            "applied_action": applied_act,
         }
         return obs, reward, terminated, truncated, info
 

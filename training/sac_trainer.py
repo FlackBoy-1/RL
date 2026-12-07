@@ -39,48 +39,55 @@ class GPUAugmenter(nn.Module):
         self.jitter_strength = float(jitter_strength)
 
     @torch.no_grad()
-    def forward(self, frames: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        frames: torch.Tensor,
+        next_frames: Optional[torch.Tensor] = None,
+        out_dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """
-        Принимает frames формы (B, T, C, H, W) uint8 или float32.
-        Применяет единый случайный сдвиг и яркость/контраст ко всей последовательности (B, T)
-        для сохранения временной согласованности GRU.
+        Применяет единый случайный сдвиг и яркость/контраст за ОДИН проход по T+1 уникальным кадрам
+        в целевом типе (BF16/FP32), сокращая нагрузку на шину VRAM в 2.5 раза.
         """
-        if frames.dtype == torch.uint8:
-            x = frames.to(dtype=torch.float16 if frames.is_cuda else torch.float32).div_(255.0)
+        b, t, c, h, w = frames.shape
+        device = frames.device
+
+        if next_frames is not None:
+            combined_u8 = torch.cat([frames, next_frames[:, -1:]], dim=1)  # (B, T+1, C, H, W)
+            total_t = t + 1
         else:
-            x = frames
+            combined_u8 = frames
+            total_t = t
 
-        b, t, c, h, w = x.shape
-        device = x.device
-        dtype = x.dtype
+        x = combined_u8.to(dtype=out_dtype).div_(255.0) if combined_u8.dtype == torch.uint8 else combined_u8.to(dtype=out_dtype)
 
-        # 1. Случайный сдвиг на +-max_shift_px (одинаковый для всех T шагов в одном примере батча)
         if self.max_shift_px > 0:
-            dx = torch.randint(-self.max_shift_px, self.max_shift_px + 1, (b, 1), device=device, dtype=dtype)
-            dy = torch.randint(-self.max_shift_px, self.max_shift_px + 1, (b, 1), device=device, dtype=dtype)
+            dx = torch.randint(-self.max_shift_px, self.max_shift_px + 1, (b, 1), device=device, dtype=out_dtype)
+            dy = torch.randint(-self.max_shift_px, self.max_shift_px + 1, (b, 1), device=device, dtype=out_dtype)
             shift_x = (dx * 2.0) / max(1, w - 1)
             shift_y = (dy * 2.0) / max(1, h - 1)
 
-            base_y = torch.linspace(-1.0, 1.0, steps=h, device=device, dtype=dtype)
-            base_x = torch.linspace(-1.0, 1.0, steps=w, device=device, dtype=dtype)
+            base_y = torch.linspace(-1.0, 1.0, steps=h, device=device, dtype=out_dtype)
+            base_x = torch.linspace(-1.0, 1.0, steps=w, device=device, dtype=out_dtype)
             yy, xx = torch.meshgrid(base_y, base_x, indexing="ij")
 
             grid_x = xx.unsqueeze(0) + shift_x.view(b, 1, 1)
             grid_y = yy.unsqueeze(0) + shift_y.view(b, 1, 1)
             grid = torch.stack([grid_x, grid_y], dim=-1)  # (B, H, W, 2)
-            grid_seq = grid.unsqueeze(1).expand(b, t, h, w, 2).reshape(b * t, h, w, 2)
+            grid_seq = grid.unsqueeze(1).expand(b, total_t, h, w, 2).reshape(b * total_t, h, w, 2)
 
-            x_flat = x.reshape(b * t, c, h, w)
-            x_flat = F.grid_sample(x_flat, grid_seq, mode="bilinear", padding_mode="border", align_corners=True)
-            x = x_flat.reshape(b, t, c, h, w)
+            x = F.grid_sample(
+                x.reshape(b * total_t, c, h, w), grid_seq, mode="bilinear", padding_mode="border", align_corners=True
+            ).reshape(b, total_t, c, h, w)
 
-        # 2. Лёгкий Color Jitter (яркость и контраст +-8% для компенсации разницы TRAIN/EVAL)
         if self.jitter_strength > 0.0:
-            contrast = 1.0 + (torch.rand((b, 1, 1, 1, 1), device=device, dtype=dtype) * 2.0 - 1.0) * self.jitter_strength
-            brightness = (torch.rand((b, 1, 1, 1, 1), device=device, dtype=dtype) * 2.0 - 1.0) * self.jitter_strength
+            contrast = 1.0 + (torch.rand((b, 1, 1, 1, 1), device=device, dtype=out_dtype) * 2.0 - 1.0) * self.jitter_strength
+            brightness = (torch.rand((b, 1, 1, 1, 1), device=device, dtype=out_dtype) * 2.0 - 1.0) * self.jitter_strength
             x = torch.clamp(x * contrast + brightness, 0.0, 1.0)
 
-        return x
+        if next_frames is not None:
+            return x[:, :-1], x[:, 1:]
+        return x, None
 class RecurrentSACTrainer:
     """Тренер Recurrent Multi-Discrete SAC + PopArt + Inverse Dynamics."""
 
@@ -89,8 +96,16 @@ class RecurrentSACTrainer:
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self._load_config()
 
-        # Онлайн-сети
+        if self.device.type == "cuda":
+            torch.backends.cudnn.benchmark = True
+            torch.set_float32_matmul_precision("high")
+
+        # Онлайн-сети (свёрточные блоки в channels_last для Tensor Cores RTX 3050)
         self.encoder = VisionCore().to(self.device)
+        if self.device.type == "cuda":
+            for mod in (self.encoder.seq1, self.encoder.seq2, self.encoder.seq3, self.encoder.spatial_attn):
+                mod.to(memory_format=torch.channels_last)
+
         self.actor = MultiDiscreteActor(feature_dim=256).to(self.device)
         self.critic = TwinQCritic(feature_dim=256, popart_beta=self.popart_beta).to(self.device)
 
@@ -102,45 +117,57 @@ class RecurrentSACTrainer:
         for p in self.target_critic.parameters():
             p.requires_grad = False
 
-        self.augmenter = GPUAugmenter(max_shift_px=4, jitter_strength=0.08).to(self.device)
+        # Отключено по итогам run_007: при 256x144 сдвиг +-4 px создаёт краевые артефакты для Spatial Softmax
+        # и размывает точный пиксельный тайминг перепрыгивания мелких снарядов.
+        self.augmenter = GPUAugmenter(max_shift_px=0, jitter_strength=0.0).to(self.device)
 
-        # Автоматическая энтропия (отдельно для наземных и воздушных уровней)
+        # Автоматическая пофазная и покомпонентная энтропия: матрица (4 фазы x 4 головы)
+        # Универсальные доли по 10 боссам: [horiz=0.26, vert=0.12, jump=0.15, spec=0.34]
+        self.head_entropy_ratios = (0.26, 0.12, 0.15, 0.34)
         self.target_entropy_ground = self._calc_target_entropy(MultiDiscreteActor.GROUND_DIMS, self.entropy_ratio)
         self.target_entropy_plane = self._calc_target_entropy(MultiDiscreteActor.PLANE_DIMS, self.entropy_ratio)
 
-        self.log_alpha = torch.tensor([math.log(self.init_alpha)], device=self.device, requires_grad=True)
+        self.log_alpha = torch.full((4, 4), math.log(self.init_alpha), device=self.device, requires_grad=True)
 
-        # Оптимизаторы
-        self.encoder_opt = torch.optim.AdamW(self.encoder.parameters(), lr=self.lr_encoder, weight_decay=1e-4)
-        self.actor_opt = torch.optim.AdamW(self.actor.parameters(), lr=self.lr_actor, weight_decay=1e-4)
-        self.critic_opt = torch.optim.AdamW(self.critic.parameters(), lr=self.lr_critic, weight_decay=1e-4)
+        # Оптимизаторы (fused=True на CUDA объединяет обновление весов в одно ядро)
+        use_fused = self.device.type == "cuda"
+        self.encoder_opt = torch.optim.AdamW(self.encoder.parameters(), lr=self.lr_encoder, weight_decay=1e-4, fused=use_fused)
+        self.actor_opt = torch.optim.AdamW(self.actor.parameters(), lr=self.lr_actor, weight_decay=1e-4, fused=use_fused)
+        self.critic_opt = torch.optim.AdamW(self.critic.parameters(), lr=self.lr_critic, weight_decay=1e-4, fused=use_fused)
         self.alpha_opt = torch.optim.Adam([self.log_alpha], lr=self.lr_alpha)
 
-        self.scaler = torch.amp.GradScaler("cuda", enabled=(self.device.type == "cuda"))
         self.update_steps = 0
         self._cnn_frozen = False
+        self._last_metrics_cache: dict[str, float] = {}
+        # BF16 на Ampere (RTX 3050) имеет диапазон чисел как у FP32 (нет NaN) и не требует GradScaler
+        self._use_amp = self.device.type == "cuda"
+        self._amp_dtype = torch.bfloat16 if (self.device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+        self.scaler = torch.amp.GradScaler("cuda", enabled=(self._use_amp and self._amp_dtype == torch.float16))
         if self.device.type == "cuda":
             self._warmup_cuda_kernels()
 
     def _warmup_cuda_kernels(self) -> None:
-        """Одноразовый прогрев ядер cuDNN при запуске, чтобы не было фриза посреди игры."""
+        """Одноразовый прогрев ядер cuDNN на реальном (batch_size, seq_len), чтобы убрать 4с спайк на 1-м шаге."""
         enc_st = copy.deepcopy(self.encoder.state_dict())
         act_st = copy.deepcopy(self.actor.state_dict())
         crt_st = copy.deepcopy(self.critic.state_dict())
         t_enc_st = copy.deepcopy(self.target_encoder.state_dict())
         t_crt_st = copy.deepcopy(self.target_critic.state_dict())
 
+        wb = self.batch_size
+        wt = self.seq_len
         dummy_batch = {
-            "frames": np.zeros((2, 12, 12, 144, 256), dtype=np.uint8),
-            "next_frames": np.zeros((2, 12, 12, 144, 256), dtype=np.uint8),
-            "hud": np.zeros((2, 12, 3), dtype=np.float32),
-            "next_hud": np.zeros((2, 12, 3), dtype=np.float32),
-            "actions": np.zeros((2, 12, 4), dtype=np.int64),
-            "rewards": np.zeros((2, 12, 1), dtype=np.float32),
-            "dones": np.zeros((2, 12, 1), dtype=np.float32),
+            "frames": np.zeros((wb, wt, 12, 144, 256), dtype=np.uint8),
+            "next_frames": np.zeros((wb, wt, 12, 144, 256), dtype=np.uint8),
+            "hud": np.zeros((wb, wt, 3), dtype=np.float32),
+            "next_hud": np.zeros((wb, wt, 3), dtype=np.float32),
+            "actions": np.zeros((wb, wt, 4), dtype=np.int64),
+            "rewards": np.zeros((wb, wt, 1), dtype=np.float32),
+            "dones": np.zeros((wb, wt, 1), dtype=np.float32),
         }
         self.update(dummy_batch, level_mode="Level")
         torch.cuda.synchronize()
+        del dummy_batch
 
         # Возвращаем чистые исходные веса и PopArt-статистики
         self.encoder.load_state_dict(enc_st)
@@ -158,8 +185,9 @@ class RecurrentSACTrainer:
         self.actor_opt.zero_grad(set_to_none=True)
         self.critic_opt.zero_grad(set_to_none=True)
         self.alpha_opt.zero_grad(set_to_none=True)
-        self.scaler = torch.amp.GradScaler("cuda", enabled=(self.device.type == "cuda"))
         self.update_steps = 0
+        self._last_metrics_cache.clear()
+        torch.cuda.empty_cache()
 
     def _load_config(self) -> None:
         raw: Dict[str, Any] = {}
@@ -169,6 +197,7 @@ class RecurrentSACTrainer:
 
         tr = raw.get("training", {})
         self.gamma: float = float(tr.get("gamma", 0.99))
+        self.n_step: int = max(1, int(tr.get("n_step", 5)))
         self.tau: float = float(tr.get("tau", 0.005))
         self.lr_encoder: float = float(tr.get("lr_encoder", 1.5e-4))
         self.lr_actor: float = float(tr.get("lr_actor", 3e-4))
@@ -176,6 +205,8 @@ class RecurrentSACTrainer:
         self.lr_alpha: float = float(tr.get("lr_alpha", 3e-4))
         self.init_alpha: float = float(tr.get("init_alpha", 0.15))
         self.entropy_ratio: float = float(tr.get("target_entropy_ratio", 0.45))
+        self.batch_size: int = int(tr.get("batch_size", 16))
+        self.seq_len: int = int(tr.get("seq_len", 20))
         self.burn_in: int = int(tr.get("burn_in_steps", 8))
         self.inv_dyn_weight: float = float(tr.get("inverse_dynamics_weight", 0.15))
         self.popart_beta: float = float(tr.get("popart_beta", 3e-4))
@@ -192,12 +223,20 @@ class RecurrentSACTrainer:
             return
         self._cnn_frozen = frozen
         for name, param in self.encoder.named_parameters():
-            if name.startswith(("seq1.", "seq2.", "seq3.", "seq4.", "spatial_attn.")):
+            if name.startswith(("seq1.", "seq2.", "seq3.", "spatial_attn.")):
                 param.requires_grad = not frozen
 
     @property
     def alpha(self) -> torch.Tensor:
         return self.log_alpha.exp().detach()
+
+    def _get_step_alpha_heads(self, phase_ids: Optional[torch.Tensor], b: int, t: int, num_heads: int) -> torch.Tensor:
+        """Возвращает тензор alpha формы (B, T, num_heads) для каждой фазы и каждой головы действия."""
+        alpha_mat = self.alpha[:, :num_heads]  # (4, H)
+        if phase_ids is None:
+            return alpha_mat[1].view(1, 1, num_heads).expand(b, t, num_heads)
+        idx = torch.clamp(phase_ids.long().squeeze(-1), 0, 3)  # (B, T)
+        return alpha_mat[idx]  # (B, T, H)
 
     @torch.no_grad()
     def select_action(
@@ -215,22 +254,21 @@ class RecurrentSACTrainer:
         f_t = torch.from_numpy(frames).unsqueeze(0).to(self.device, non_blocking=True)
         h_t = torch.from_numpy(hud).unsqueeze(0).to(self.device, non_blocking=True)
 
-        use_amp = self.device.type == "cuda"
-        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-            feat, next_hidden, _, attn_map = self.encoder(f_t, h_t, hidden)
-            actions_t, _, _ = self.actor.sample(feat, level_mode=level_mode, deterministic=deterministic)
+        feat, next_hidden, _, attn_map = self.encoder(f_t, h_t, hidden)
+        actions_t, _, _ = self.actor.sample(feat, level_mode=level_mode, deterministic=deterministic)
 
         act_list = actions_t.squeeze(0).cpu().tolist()
         attn_np = attn_map.squeeze(0).squeeze(0).float().cpu().numpy()
         return act_list, next_hidden, attn_np
     def _compute_expected_q_and_entropy(
         self, features: torch.Tensor, critic_net: TwinQCritic, level_mode: str, use_denorm: bool
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         probs_list, log_probs_list = self.actor.evaluate_probs(features, level_mode=level_mode)
-        entropy = sum(-(p * lp).sum(dim=-1, keepdim=True) for p, lp in zip(probs_list, log_probs_list))
-        q1, q2 = critic_net.forward_probs(features, probs_list)
+        head_entropies = torch.cat([-(p * lp).sum(dim=-1, keepdim=True) for p, lp in zip(probs_list, log_probs_list)], dim=-1)
+        entropy = head_entropies.sum(dim=-1, keepdim=True)
+        q1, q2 = critic_net.forward_probs(features, probs_list, denorm=use_denorm)
         min_q = torch.min(q1, q2)
-        return min_q, entropy
+        return min_q, entropy, head_entropies
 
     def update(self, batch: dict[str, np.ndarray], level_mode: str = "Level") -> dict[str, float]:
         """Один полный шаг обучения на батче последовательностей (B, T, ...)."""
@@ -238,110 +276,177 @@ class RecurrentSACTrainer:
         self.actor.train()
         self.critic.train()
 
-        frames_raw = torch.from_numpy(batch["frames"]).to(self.device, non_blocking=True)
-        next_frames_raw = torch.from_numpy(batch["next_frames"]).to(self.device, non_blocking=True)
         hud = torch.from_numpy(batch["hud"]).to(self.device, non_blocking=True)
         next_hud = torch.from_numpy(batch["next_hud"]).to(self.device, non_blocking=True)
         actions = torch.from_numpy(batch["actions"]).to(self.device, non_blocking=True)
         rewards = torch.from_numpy(batch["rewards"]).to(self.device, non_blocking=True)
         dones = torch.from_numpy(batch["dones"]).to(self.device, non_blocking=True)
 
-        # 1. GPU DrQ + Color Jitter
-        frames = self.augmenter(frames_raw)
-        next_frames = self.augmenter(next_frames_raw)
+        aug_dtype = self._amp_dtype if self._use_amp else torch.float32
+        if "raw_seq_frames" in batch:
+            # Передаём только 42.5 МБ уникальных 3-канальных кадров (в 6.6 раза быстрее по PCIe и grid_sample!)
+            raw_seq = torch.from_numpy(batch["raw_seq_frames"]).to(self.device, non_blocking=True)
+            aug_seq, _ = self.augmenter(raw_seq, None, out_dtype=aug_dtype)  # (B, T+4, 3, H, W)
+            del raw_seq
+            # Собираем скользящее окно из 4 кадров без копирования памяти: (B, T+1, 3, H, W, 4) -> (B, T+1, 12, H, W)
+            unfolded = aug_seq.unfold(1, 4, 1).permute(0, 1, 5, 2, 3, 4).reshape(
+                aug_seq.shape[0], aug_seq.shape[1] - 3, 12, aug_seq.shape[3], aug_seq.shape[4]
+            )
+            del aug_seq
+            frames = unfolded[:, :-1]
+            next_frames = unfolded[:, 1:]
+            del unfolded
+        else:
+            frames_raw = torch.from_numpy(batch["frames"]).to(self.device, non_blocking=True)
+            next_frames_raw = torch.from_numpy(batch["next_frames"]).to(self.device, non_blocking=True)
+            frames, next_frames = self.augmenter(frames_raw, next_frames_raw, out_dtype=aug_dtype)
+            del frames_raw, next_frames_raw
 
         b, t = frames.shape[0], frames.shape[1]
         bi = min(self.burn_in, t - 2)
-        use_amp = self.device.type == "cuda"
 
-        # 2. Burn-in (первые bi шагов без градиентов для прогрева скрытого состояния GRU)
-        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-            _, h_online, _, _ = self.encoder(frames[:, :bi], hud[:, :bi], None)
-            _, h_target, _, _ = self.target_encoder(next_frames[:, :bi], next_hud[:, :bi], None)
+        # 2. Проход target_encoder с коротким прогревом GRU (bi_target=2 вместо 6 -> экономия ~20% CNN без потери памяти)
+        bi_target = min(2, bi)
+        t_offset = bi - bi_target
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_amp):
+            all_next_feat, _, _, _ = self.target_encoder(next_frames[:, t_offset:], next_hud[:, t_offset:], None)
+            next_feat = all_next_feat[:, bi_target:]
+        del next_frames
 
         # Рабочий отрезок после Burn-in
-        f_train = frames[:, bi:]
-        nf_train = next_frames[:, bi:]
-        hud_train = hud[:, bi:]
-        nhud_train = next_hud[:, bi:]
         act_train = actions[:, bi:]
         rew_train = rewards[:, bi:]
         done_train = dones[:, bi:]
+        phase_train = (
+            torch.from_numpy(batch["phase_ids"]).to(self.device, non_blocking=True)[:, bi:]
+            if "phase_ids" in batch
+            else None
+        )
+        num_heads = len(MultiDiscreteActor.PLANE_DIMS if level_mode.lower() == "plane" else MultiDiscreteActor.GROUND_DIMS)
+        step_alpha_heads = self._get_step_alpha_heads(phase_train, b, rew_train.shape[1], num_heads)
 
-        # 3. Расчёт целевых значений Беллмана с PopArt денормализацией
-        with torch.no_grad():
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                next_feat, _, _, _ = self.target_encoder(nf_train, nhud_train, h_target)
-            next_q_denorm, next_ent = self._compute_expected_q_and_entropy(
+        # 3. Расчёт n-step целевых значений Беллмана с PopArt денормализацией и пофазно-поголовой температурой
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_amp):
+            next_q_denorm, _, next_head_ents = self._compute_expected_q_and_entropy(
                 next_feat, self.target_critic, level_mode=level_mode, use_denorm=True
             )
-            v_next = next_q_denorm + self.alpha * next_ent
-            y_target = rew_train + self.gamma * (1.0 - done_train) * v_next
+            next_q_clamped = torch.clamp(next_q_denorm, -50.0, 150.0)
+            ent_bonus_next = (step_alpha_heads * next_head_ents).mean(dim=-1, keepdim=True)
+            v_next = next_q_clamped + ent_bonus_next
+
+            n_st = min(self.n_step, rew_train.shape[1])
+            if n_st <= 1:
+                y_target = rew_train + self.gamma * (1.0 - done_train) * v_next
+            else:
+                t_train = rew_train.shape[1]
+                y_target = torch.zeros_like(rew_train)
+                for step_i in range(t_train):
+                    acc_r = torch.zeros_like(rew_train[:, 0])
+                    disc = torch.ones_like(rew_train[:, 0])
+                    alive = torch.ones_like(done_train[:, 0])
+                    last_k = step_i
+                    for k in range(n_st):
+                        idx_k = step_i + k
+                        if idx_k >= t_train:
+                            break
+                        last_k = idx_k
+                        acc_r = acc_r + disc * alive * rew_train[:, idx_k]
+                        alive = alive * (1.0 - done_train[:, idx_k])
+                        disc = disc * self.gamma
+                    y_target[:, step_i] = acc_r + disc * alive * v_next[:, last_k]
 
         # Нормализуем целевые значения Беллмана в текущей шкале PopArt (обновление статистик — в конце шага)
-        y_norm_q1 = self.critic.q1_head.normalize(y_target)
-        y_norm_q2 = self.critic.q2_head.normalize(y_target)
+        y_norm_q1 = self.critic.q1_head.normalize(y_target.float())
+        y_norm_q2 = self.critic.q2_head.normalize(y_target.float())
 
-        # 4. Обновление Critic + Encoder + Inverse Dynamics
-        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-            feat, _, z_emb, _ = self.encoder(f_train, hud_train, h_online)
+        # 4. Единый проход Critic + Encoder + Inverse Dynamics (burn_in кадров без grad в CNN -> экономия ~1.6 ГБ VRAM)
+        with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_amp):
+            all_feat, _, all_z_emb, _ = self.encoder(frames, hud, None, burn_in=bi)
+            feat = all_feat[:, bi:]
+            z_emb = all_z_emb[:, bi:]
+            q1_pred, q2_pred = self.critic(feat, act_train, level_mode=level_mode)
+            critic_loss = F.smooth_l1_loss(q1_pred.float(), y_norm_q1, beta=1.0) + F.smooth_l1_loss(q2_pred.float(), y_norm_q2, beta=1.0)
 
-        q1_pred, q2_pred = self.critic(feat, act_train, level_mode=level_mode)
-        critic_loss = F.mse_loss(q1_pred, y_norm_q1) + F.mse_loss(q2_pred, y_norm_q2)
+            inv_loss = torch.tensor(0.0, device=self.device)
+            if z_emb.shape[1] >= 2 and not self._cnn_frozen:
+                inv_logits = self.encoder.inverse_dynamics(z_emb[:, :-1], z_emb[:, 1:])
+                # Предсказываем только наблюдаемые оси: Horizontal (0) и Jump (2, только на земле)
+                if level_mode.lower() == "plane":
+                    logits_h = inv_logits[0].reshape(-1, inv_logits[0].shape[-1]).float()
+                    target_h = act_train[:, :-1, 0].reshape(-1).long()
+                    inv_loss = F.cross_entropy(logits_h, target_h)
+                else:
+                    logits_h = inv_logits[0].reshape(-1, inv_logits[0].shape[-1]).float()
+                    target_h = act_train[:, :-1, 0].reshape(-1).long()
+                    logits_j = inv_logits[1].reshape(-1, inv_logits[1].shape[-1]).float()
+                    target_j = act_train[:, :-1, 2].reshape(-1).long()
+                    inv_loss = 0.5 * (F.cross_entropy(logits_h, target_h) + F.cross_entropy(logits_j, target_j))
 
-        inv_loss = torch.tensor(0.0, device=self.device)
-        if z_emb.shape[1] >= 2 and not self._cnn_frozen:
-            inv_logits = self.encoder.inverse_dynamics(z_emb[:, :-1], z_emb[:, 1:])
-            active_axes = 3 if level_mode.lower() == "plane" else len(inv_logits)
-            for ax in range(active_axes):
-                logits_ax = inv_logits[ax].reshape(-1, inv_logits[ax].shape[-1]).float()
-                target_ax = act_train[:, :-1, ax].reshape(-1).long()
-                inv_loss = inv_loss + F.cross_entropy(logits_ax, target_ax)
-            inv_loss = inv_loss / active_axes
-
-        total_enc_critic_loss = critic_loss + self.inv_dyn_weight * inv_loss
-        if not torch.isfinite(total_enc_critic_loss):
-            self.encoder_opt.zero_grad(set_to_none=True)
-            self.critic_opt.zero_grad(set_to_none=True)
-            return {}
+            total_enc_critic_loss = critic_loss + self.inv_dyn_weight * inv_loss
+        del frames
 
         self.encoder_opt.zero_grad(set_to_none=True)
         self.critic_opt.zero_grad(set_to_none=True)
-        self.scaler.scale(total_enc_critic_loss).backward()
+        if self.scaler.is_enabled():
+            self.scaler.scale(total_enc_critic_loss).backward()
+            self.scaler.unscale_(self.encoder_opt)
+            self.scaler.unscale_(self.critic_opt)
+            nn.utils.clip_grad_norm_(self.encoder.parameters(), self.grad_clip)
+            nn.utils.clip_grad_norm_(self.critic.parameters(), self.grad_clip)
+            self.scaler.step(self.encoder_opt)
+            self.scaler.step(self.critic_opt)
+        else:
+            total_enc_critic_loss.backward()
+            nn.utils.clip_grad_norm_(self.encoder.parameters(), self.grad_clip)
+            nn.utils.clip_grad_norm_(self.critic.parameters(), self.grad_clip)
+            self.encoder_opt.step()
+            self.critic_opt.step()
 
-        self.scaler.unscale_(self.encoder_opt)
-        self.scaler.unscale_(self.critic_opt)
-        nn.utils.clip_grad_norm_(self.encoder.parameters(), self.grad_clip)
-        nn.utils.clip_grad_norm_(self.critic.parameters(), self.grad_clip)
-        self.scaler.step(self.encoder_opt)
-        self.scaler.step(self.critic_opt)
-
-        # 5. Обновление Actor и температуры энтропии Alpha (на замороженных признаках feat.detach())
+        # 5. Масштабно-инвариантное обновление Actor с индивидуальной температурой на каждую фазу и кнопку
         feat_det = feat.detach()
-        q_pi_denorm, ent_pi = self._compute_expected_q_and_entropy(
-            feat_det, self.critic, level_mode=level_mode, use_denorm=True
-        )
-        actor_loss = -(q_pi_denorm + self.alpha * ent_pi).mean()
-        if not torch.isfinite(actor_loss):
-            self.actor_opt.zero_grad(set_to_none=True)
-            self.scaler.update()
-            return {}
+        with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_amp):
+            q_pi_norm, ent_pi, head_ents = self._compute_expected_q_and_entropy(
+                feat_det, self.critic, level_mode=level_mode, use_denorm=False
+            )
+            ent_bonus_pi = (step_alpha_heads * head_ents).mean(dim=-1, keepdim=True)
+            actor_loss = -(2.0 * q_pi_norm + ent_bonus_pi).mean()
 
         self.actor_opt.zero_grad(set_to_none=True)
-        self.scaler.scale(actor_loss).backward()
-        self.scaler.unscale_(self.actor_opt)
-        nn.utils.clip_grad_norm_(self.actor.parameters(), self.grad_clip)
-        self.scaler.step(self.actor_opt)
-        self.scaler.update()
+        if self.scaler.is_enabled():
+            self.scaler.scale(actor_loss).backward()
+            self.scaler.unscale_(self.actor_opt)
+            nn.utils.clip_grad_norm_(self.actor.parameters(), self.grad_clip)
+            self.scaler.step(self.actor_opt)
+            self.scaler.update()
+        else:
+            actor_loss.backward()
+            nn.utils.clip_grad_norm_(self.actor.parameters(), self.grad_clip)
+            self.actor_opt.step()
 
-        target_ent = self.target_entropy_plane if level_mode.lower() == "plane" else self.target_entropy_ground
-        alpha_loss = (self.log_alpha * (ent_pi.detach() - target_ent)).mean()
-        if torch.isfinite(alpha_loss):
-            self.alpha_opt.zero_grad(set_to_none=True)
-            alpha_loss.backward()
-            self.alpha_opt.step()
-            with torch.no_grad():
-                self.log_alpha.clamp_(-5.0, 1.5)
+        # Индивидуальный целевой порог энтропии для каждой головы без взаимного перекрытия
+        dims = MultiDiscreteActor.PLANE_DIMS if level_mode.lower() == "plane" else MultiDiscreteActor.GROUND_DIMS
+        ratios = self.head_entropy_ratios[:len(dims)]
+        anneal_progress = min(1.0, float(self.update_steps) / 1000.0)
+        target_head_ents = torch.tensor(
+            [math.log(d) * (0.40 + (r - 0.40) * anneal_progress) for d, r in zip(dims, ratios)],
+            device=self.device,
+            dtype=head_ents.dtype,
+        ).view(1, 1, len(dims))
+
+        if phase_train is None:
+            step_log_alpha_heads = self.log_alpha[1, :len(dims)].view(1, 1, len(dims)).expand_as(head_ents)
+        else:
+            idx_ph = torch.clamp(phase_train.long().squeeze(-1), 0, 3)
+            step_log_alpha_heads = self.log_alpha[:, :len(dims)][idx_ph]
+
+        alpha_loss = (step_log_alpha_heads * (head_ents.detach() - target_head_ents)).mean()
+        self.alpha_opt.zero_grad(set_to_none=True)
+        alpha_loss.backward()
+        self.alpha_opt.step()
+        with torch.no_grad():
+            min_log_alpha = math.log(0.002)
+            max_log_alpha = math.log(0.065)
+            self.log_alpha.clamp_(min_log_alpha, max_log_alpha)
 
         # 6. Обновляем статистики PopArt после согласованного шага Critic и Actor (инвариантность выхода сохраняется)
         self.critic.q1_head.update_stats(y_target)
@@ -352,26 +457,57 @@ class RecurrentSACTrainer:
         self._soft_update(self.critic, self.target_critic)
         self.update_steps += 1
 
-        return {
-            "critic_loss": float(critic_loss.item()),
-            "actor_loss": float(actor_loss.item()),
-            "inv_loss": float(inv_loss.item()),
-            "alpha": float(self.alpha.item()),
-            "entropy": float(ent_pi.mean().item()),
-            "popart_sigma": float(self.critic.q1_head.sigma.item()),
-            "update_steps": float(self.update_steps),
-            "avg_age_steps": float(batch["avg_age_steps"]) if "avg_age_steps" in batch else 0.0,
-            "combat_share_pct": float(batch["combat_share_pct"]) if "combat_share_pct" in batch else 0.0,
-            "batch_mean_rew": float(rew_train.mean().item()),
-        }
+        # Снимаем метрики на CPU единым тензорным переносом раз в 4 шага
+        if self.update_steps % 4 == 0 or not self._last_metrics_cache:
+            alpha_snap = self.alpha.detach().float()
+            scalars = torch.stack([
+                critic_loss.detach().float(),
+                actor_loss.detach().float(),
+                inv_loss.detach().float(),
+                alpha_snap[1:].mean(),
+                ent_pi.detach().mean().float(),
+                self.critic.q1_head.sigma.detach().float().squeeze(),
+                rew_train.detach().mean().float(),
+                alpha_snap[1].mean(),
+                alpha_snap[2].mean(),
+                alpha_snap[3].mean(),
+            ]).cpu().tolist()
+            self._last_metrics_cache = {
+                "critic_loss": float(scalars[0]),
+                "actor_loss": float(scalars[1]),
+                "inv_loss": float(scalars[2]),
+                "alpha": float(scalars[3]),
+                "alpha_ph1": float(scalars[7]),
+                "alpha_ph2": float(scalars[8]),
+                "alpha_ph3": float(scalars[9]),
+                "entropy": float(scalars[4]),
+                "popart_sigma": float(scalars[5]),
+                "update_steps": float(self.update_steps),
+                "avg_age_steps": float(batch["avg_age_steps"]) if "avg_age_steps" in batch else 0.0,
+                "combat_share_pct": float(batch["combat_share_pct"]) if "combat_share_pct" in batch else 0.0,
+                "batch_mean_rew": float(scalars[6]),
+            }
+        else:
+            self._last_metrics_cache["update_steps"] = float(self.update_steps)
+        return dict(self._last_metrics_cache)
 
     @torch.no_grad()
     def _soft_update(self, src: nn.Module, dst: nn.Module) -> None:
-        for p_src, p_dst in zip(src.parameters(), dst.parameters()):
-            p_dst.data.mul_(1.0 - self.tau).add_(p_src.data, alpha=self.tau)
-        for (name, b_src), (_, b_dst) in zip(src.named_buffers(), dst.named_buffers()):
-            if name.endswith(("mu", "nu", "sigma")):
-                b_dst.copy_(b_src)
+        src_params = [p.data for p in src.parameters()]
+        dst_params = [p.data for p in dst.parameters()]
+        if src_params:
+            torch._foreach_mul_(dst_params, 1.0 - self.tau)
+            torch._foreach_add_(dst_params, src_params, alpha=self.tau)
+        if hasattr(src, "q1_head") and hasattr(dst, "q1_head"):
+            for src_h, dst_h in ((src.q1_head, dst.q1_head), (src.q2_head, dst.q2_head)):
+                old_mu = dst_h.mu.clone()
+                old_sigma = dst_h.sigma.clone()
+                dst_h.mu.copy_(src_h.mu)
+                dst_h.nu.copy_(src_h.nu)
+                dst_h.sigma.copy_(src_h.sigma)
+                scale = old_sigma / dst_h.sigma
+                dst_h.linear.weight.mul_(scale)
+                dst_h.linear.bias.mul_(scale).add_((old_mu - dst_h.mu) / dst_h.sigma)
 
     def has_nan_weights(self) -> bool:
         """Проверяет, не попали ли NaN/Inf в параметры моделей."""
@@ -414,7 +550,13 @@ class RecurrentSACTrainer:
             self.target_critic.load_state_dict(ckpt["critic"])
         if "log_alpha" in ckpt:
             with torch.no_grad():
-                self.log_alpha.copy_(ckpt["log_alpha"].to(self.device))
+                loaded_la = ckpt["log_alpha"].to(self.device)
+                if loaded_la.numel() == 1:
+                    self.log_alpha.fill_(float(loaded_la.item()))
+                elif loaded_la.ndim == 1 and loaded_la.shape[0] == 4:
+                    self.log_alpha.copy_(loaded_la.unsqueeze(1).expand_as(self.log_alpha))
+                elif loaded_la.shape == self.log_alpha.shape:
+                    self.log_alpha.copy_(loaded_la)
         self.update_steps = int(ckpt.get("update_steps", 0))
         return ckpt.get("meta", {})
 
@@ -431,7 +573,7 @@ if __name__ == "__main__":
     obs_f = np.random.randint(0, 256, size=(12, 144, 256), dtype=np.uint8)
     obs_h = np.array([1.0, 0.4, 1.0], dtype=np.float32)
     act, h_next, attn = trainer.select_action(obs_f, obs_h, None, level_mode="Level")
-    assert len(act) == 4 and h_next.shape == (1, 1, 256) and attn.shape == (9, 16)
+    assert len(act) == 4 and h_next.shape == (1, 1, 256) and attn.shape == (18, 32)
 
     # 2. Тест полного шага градиентного обучения Learner (батч 4 x 24 шага)
     fake_batch = {

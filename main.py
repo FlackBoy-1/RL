@@ -8,6 +8,7 @@ main.py — Главная точка входа Cuphead RL Agent (v8.3).
 import argparse
 import asyncio
 from collections import deque
+import copy
 from pathlib import Path
 import sqlite3
 import mmap
@@ -18,6 +19,7 @@ import time
 from typing import Any, Optional
 
 import numpy as np
+import torch
 
 from env.cuphead_env import CupheadEnv
 from training.sac_trainer import RecurrentSACTrainer
@@ -25,6 +27,7 @@ from training.seq_buffer import SequenceReplayBuffer
 from utils.dashboard import DashboardProcess
 from utils.hardware_guard import HardwareGuard
 from utils.hot_config import HotConfig
+from utils.run_logger import RunLogger
 
 
 class MetricsLogger:
@@ -33,11 +36,14 @@ class MetricsLogger:
     def __init__(self, db_path: str | Path = "metrics.db"):
         self.db_path = Path(db_path)
         self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         self._init_db()
 
     def _init_db(self) -> None:
-        with self._lock, sqlite3.connect(self.db_path) as conn:
-            conn.execute("""
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("""
                 CREATE TABLE IF NOT EXISTS episodes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts REAL,
@@ -65,10 +71,11 @@ class MetricsLogger:
                     is_warmup INTEGER
                 )
             """)
+            self._conn.commit()
 
     def log_episode(self, row: dict[str, Any]) -> None:
-        with self._lock, sqlite3.connect(self.db_path) as conn:
-            conn.execute(
+        with self._lock:
+            self._conn.execute(
                 """
                 INSERT INTO episodes (
                     ts, mode, boss, episode, total_steps, won, winrate,
@@ -103,19 +110,25 @@ class MetricsLogger:
                     int(row["is_warmup"]),
                 ),
             )
+            self._conn.commit()
 
     def get_totals(self) -> tuple[int, int]:
         """Возвращает (последний номер попытки, общее число шагов) из metrics.db."""
-        if not self.db_path.exists():
-            return 0, 0
         try:
-            with self._lock, sqlite3.connect(self.db_path) as conn:
-                row = conn.execute("SELECT MAX(episode), MAX(total_steps) FROM episodes").fetchone()
+            with self._lock:
+                row = self._conn.execute("SELECT MAX(episode), MAX(total_steps) FROM episodes").fetchone()
                 if row and row[0] is not None:
                     return int(row[0]), int(row[1] or 0)
         except Exception:
             pass
         return 0, 0
+
+    def close(self) -> None:
+        try:
+            with self._lock:
+                self._conn.close()
+        except Exception:
+            pass
 
 
 class SmartCheckpointManager:
@@ -215,21 +228,50 @@ class AsyncRLRunner:
             self._ckpt_meta = self.trainer.load_checkpoint(checkpoint)
             print(f"[Init] Загружен чекпоинт {checkpoint} | meta={self._ckpt_meta}")
 
+        # Отдельные копии весов для потока Actor на CPU (threads=4 -> ~17.1 мс/шаг, 20 Hz + 2 свободных ядра под JPEG-декод)
+        self._actor_device = torch.device("cpu")
+        torch.set_num_threads(4)
+        self.env_encoder = copy.deepcopy(self.trainer.encoder).to(self._actor_device).float().eval()
+        self.env_actor = copy.deepcopy(self.trainer.actor).to(self._actor_device).float().eval()
+        for p in self.env_encoder.parameters():
+            p.requires_grad = False
+        for p in self.env_actor.parameters():
+            p.requires_grad = False
+
         buf_cap = int(self.hot_cfg.get_nested("buffer", "max_size") or 180_000)
         seq_len = int(self.hot_cfg.get_nested("buffer", "sequence_length") or self.hot_cfg.get_nested("training", "seq_len") or 20)
         jpeg_q = int(self.hot_cfg.get_nested("buffer", "jpeg_quality") or 85)
 
+        self.run_logger = RunLogger(base_dir="runs", config_path=config_path, resume=self._resumed_from_ckpt)
+        if checkpoint:
+            ckpt_p = Path(checkpoint).resolve()
+            # Если чекпоинт загружен из конкретной папки runs/run_XXX/checkpoints/, продолжаем писать в неё
+            if ckpt_p.parent.name == "checkpoints" and ckpt_p.parent.parent.parent.name == "runs":
+                target_run_dir = ckpt_p.parent.parent
+                if target_run_dir.exists() and self.run_logger.run_dir.resolve() != target_run_dir:
+                    old_run_dir = self.run_logger.run_dir
+                    self.run_logger.run_dir = target_run_dir
+                    self.run_logger.checkpoints_dir = target_run_dir / "checkpoints"
+                    self.run_logger.db_path = target_run_dir / "metrics.db"
+                    self.run_logger.log_path = target_run_dir / "train_events.jsonl"
+                    try:
+                        if old_run_dir.exists() and not any(old_run_dir.iterdir()):
+                            old_run_dir.rmdir()
+                    except Exception:
+                        pass
+        print(f"[RunLogger] Директория текущего прогона: {self.run_logger.run_dir}")
+
         self.buffer = SequenceReplayBuffer(capacity=buf_cap, seq_len=seq_len, jpeg_quality=jpeg_q)
         save_best_dmg = bool(self.hot_cfg.get_nested("checkpoints", "save_best_damage") if self.hot_cfg.get_nested("checkpoints", "save_best_damage") is not None else True)
         save_best_wr = bool(self.hot_cfg.get_nested("checkpoints", "save_best_winrate") if self.hot_cfg.get_nested("checkpoints", "save_best_winrate") is not None else True)
-        self.ckpt_mgr = SmartCheckpointManager("checkpoints", save_best_damage=save_best_dmg, save_best_winrate=save_best_wr)
-        self.metrics_db = MetricsLogger("metrics.db")
+        self.ckpt_mgr = SmartCheckpointManager(self.run_logger.checkpoints_dir, save_best_damage=save_best_dmg, save_best_winrate=save_best_wr)
+        self.metrics_db = MetricsLogger(self.run_logger.db_path)
         self.ckpt_mgr.sync_from_db(self.metrics_db.db_path, self._ckpt_meta)
 
         self.guard = HardwareGuard(
             config_path,
             check_interval=2.0,
-            on_emergency_save=lambda: self.trainer.save_checkpoint("checkpoints/emergency_hw.pt"),
+            on_emergency_save=lambda: self.trainer.save_checkpoint(self.run_logger.checkpoints_dir / "emergency_hw.pt"),
         )
 
         self.env = CupheadEnv(
@@ -241,40 +283,139 @@ class AsyncRLRunner:
 
         self._stop_event = threading.Event()
         self._gpu_lock = threading.Lock()
-        self._is_resetting = False
+        self._is_training_window = False
+        self._pause_epoch = 0
+        self._pause_updates_done = 0
+        self._max_pause_updates = 3
+        self._last_gpu_update_end_t = 0.0
+        self._weights_dirty = False
+        self._want_sync = False
+        self._ready_actor_sd: Optional[tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]] = None
+        self._train_window_until = 0.0
         self._current_level_mode = "Level"
         self._batch_scale = 1.0
         self._last_learner_metrics: dict[str, float] = {}
-        # Крошечный буфер Shared Memory для тепловой карты внимания (1 байт active + 9*16 float32 = 577 байт)
-        self._attn_mm = mmap.mmap(-1, 1 + 9 * 16 * 4, "CupheadRL_AttnMem")
+        # Буфер Shared Memory для тепловой карты внимания (1 байт active + 18*32 float32 = 2305 байт)
+        self._attn_mm = mmap.mmap(-1, 1 + 18 * 32 * 4, "CupheadRL_AttnMem")
         self._attn_mm[0] = 0
+
+    def _open_training_window(self, duration_sec: float = 3.1, max_updates: int = 3) -> None:
+        """Открывает ограниченное по времени и числу апдейтов окно обучения на время env.reset()."""
+        self._pause_epoch += 1
+        self._pause_updates_done = 0
+        self._max_pause_updates = int(max_updates)
+        self._train_window_until = time.monotonic() + float(duration_sec)
+        self._is_training_window = True
+
+    def _close_training_window(self) -> None:
+        """Безусловно закрывает окно паузы перед стартом боя или при обрыве эпизода."""
+        self._is_training_window = False
+        self._train_window_until = 0.0
+
+    def _sync_actor_weights_to_cpu(self, blocking: bool = False) -> None:
+        """Применяет подготовленные веса или копирует с GPU на CPU без ожидания в цикле боя."""
+        ready = self._ready_actor_sd
+        if ready is not None:
+            self._ready_actor_sd = None
+            self.env_encoder.load_state_dict(ready[0])
+            self.env_actor.load_state_dict(ready[1])
+            return
+        if not self._gpu_lock.acquire(blocking=blocking):
+            return
+        try:
+            enc_sd = {k: v.detach().cpu() for k, v in self.trainer.encoder.state_dict().items()}
+            act_sd = {k: v.detach().cpu() for k, v in self.trainer.actor.state_dict().items()}
+            self._weights_dirty = False
+            self._want_sync = False
+        finally:
+            self._gpu_lock.release()
+        self.env_encoder.load_state_dict(enc_sd)
+        self.env_actor.load_state_dict(act_sd)
 
 
     def _learner_worker(self, warmup_steps: int, batch_size: int) -> None:
-        """Фоновый поток обучения нейросети на RTX 3050."""
+        """Поток обучения на RTX 3050: до 3 апдейтов в паузе + непрерывный поток в бою (~10-12 upd за попытку)."""
         import torch
         started_msg = False
+        initial_updates = self.trainer.update_steps
+        combat_updates = 0
+        # Actor перенесён на CPU (19.8 Hz), поэтому GPU в бою полностью свободен — убираем искусственный тормоз
+        min_combat_cooldown_sec = 0.03
+
         while not self._stop_event.is_set():
             if len(self.buffer) < warmup_steps:
-                time.sleep(0.03)
+                time.sleep(0.05)
                 continue
             if not started_msg:
-                print(f"\n[Learner] Буфер прогрет ({len(self.buffer)} шагов)! Запускаю градиентное обучение на {self.trainer.device}...\n")
+                print(f"\n[Learner] Буфер прогрет ({len(self.buffer)} шагов)! Обучение запущено...\n")
                 started_msg = True
 
-            if self.trainer.update_steps * 2 >= len(self.buffer):
-                time.sleep(0.03)
+            now_m = time.monotonic()
+            if self._is_training_window and now_m >= self._train_window_until:
+                self._is_training_window = False
+
+            in_pause = bool(self._is_training_window)
+            cur_pause_epoch = self._pause_epoch
+
+            max_spd = float(self.hot_cfg.get_nested("hardware_guard", "time_scale_control", "max_multiplier") or 1.0)
+            if max_spd > 1.15 and not in_pause:
+                time.sleep(0.02)
                 continue
 
-            if self._is_resetting:
-                time.sleep(0.06)
+            if in_pause:
+                if self._pause_updates_done >= self._max_pause_updates:
+                    time.sleep(0.02)
+                    continue
+                if self._pause_updates_done > 0 and (self._train_window_until - now_m) < 0.95:
+                    time.sleep(0.02)
+                    continue
+            else:
+                # Используем монотонный счётчик total_added, чтобы боевые апдейты не отключались при заполнении буфера!
+                total_added = int(getattr(self.buffer, "total_added", len(self.buffer)))
+                new_steps_since_start = max(0, total_added - warmup_steps)
+                if combat_updates * 14 >= new_steps_since_start + 28:
+                    time.sleep(0.02)
+                    continue
+                if (now_m - self._last_gpu_update_end_t) < min_combat_cooldown_sec:
+                    time.sleep(0.01)
+                    continue
+
+            total_added_all = int(getattr(self.buffer, "total_added", len(self.buffer)))
+            session_updates = self.trainer.update_steps - initial_updates
+            if session_updates * 5 >= total_added_all:
+                time.sleep(0.02)
                 continue
 
             eff_batch = max(4, int(batch_size * self._batch_scale))
             try:
-                batch = self.buffer.sample(batch_size=eff_batch)
+                batch = self.buffer.sample(eff_batch)
+                if not batch:
+                    time.sleep(0.02)
+                    continue
+
+                if in_pause and (not self._is_training_window or self._pause_epoch != cur_pause_epoch):
+                    continue
+
                 with self._gpu_lock:
-                    self._last_learner_metrics = self.trainer.update(batch, level_mode=self._current_level_mode)
+                    metrics = self.trainer.update(batch, level_mode=self._current_level_mode)
+                    if metrics and self._want_sync:
+                        enc_sd = {k: v.detach().cpu() for k, v in self.trainer.encoder.state_dict().items()}
+                        act_sd = {k: v.detach().cpu() for k, v in self.trainer.actor.state_dict().items()}
+                        self._ready_actor_sd = (enc_sd, act_sd)
+                        self._want_sync = False
+                        self._weights_dirty = False
+                self._last_gpu_update_end_t = time.monotonic()
+
+                if metrics:
+                    self._last_learner_metrics = metrics
+                    if self._ready_actor_sd is None:
+                        self._weights_dirty = True
+                    if in_pause and self._pause_epoch == cur_pause_epoch:
+                        self._pause_updates_done += 1
+                    else:
+                        combat_updates += 1
+
+                time.sleep(0.01)
             except torch.cuda.OutOfMemoryError:
                 torch.cuda.empty_cache()
                 self._batch_scale = max(0.25, self._batch_scale * 0.5)
@@ -285,15 +426,13 @@ class AsyncRLRunner:
                 continue
             except Exception as ex:
                 print(f"[Learner] Предупреждение шага обучения: {ex}")
-                time.sleep(0.1)
-
-            time.sleep(0.002)
+                time.sleep(0.05)
 
     def run_train(self, max_episodes: int = 5000) -> None:
         warmup_steps = int(self.hot_cfg.get_nested("training", "warmup_steps") or 2000)
-        batch_size = int(self.hot_cfg.get_nested("training", "batch_size") or 16)
+        batch_size = int(self.hot_cfg.get_nested("training", "batch_size") or 11)
         if self._resumed_from_ckpt:
-            warmup_steps = min(warmup_steps, 1500)
+            warmup_steps = int(self.hot_cfg.get_nested("training", "resume_warmup_steps") or 1500)
         if self.dry_run:
             warmup_steps = 80
             batch_size = 4
@@ -308,7 +447,13 @@ class AsyncRLRunner:
         total_steps = max(db_steps, int(self._ckpt_meta.get("total_steps", 0)))
 
         recent_latencies: deque[float] = deque(maxlen=300)
+        recent_gpu_ms: deque[float] = deque(maxlen=300)
+        recent_unity_ms: deque[float] = deque(maxlen=300)
+        recent_cpu_ms: deque[float] = deque(maxlen=300)
+        recent_ig_steps: deque[tuple[float, float]] = deque(maxlen=25)
+        self.guard._time_scale = self.guard.min_multiplier
         last_applied_ts = 1.0
+        last_ts_change_t = 0.0
 
         print(
             f"[Train] Старт обучения | Boss={self.boss or 'Current'} | Попытка #{start_ep + 1} | "
@@ -332,16 +477,24 @@ class AsyncRLRunner:
                     return
                 print("[Train] Игра обнаружена! Подключаюсь к BridgeServer...")
 
-        # Запрещаем Windows гасить экран и уходить в автоблокировку во время обучения
+        # Запрещаем Windows гасить экран, уходить в сон и замораживать консоль кликом (QuickEdit Mode)
         if sys.platform == "win32" and not self.dry_run:
             try:
                 import ctypes
-                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000002)
+                kernel32 = ctypes.windll.kernel32
+                kernel32.SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000002)
+                h_stdin = kernel32.GetStdHandle(-10)
+                mode = ctypes.c_uint32()
+                if kernel32.GetConsoleMode(h_stdin, ctypes.byref(mode)):
+                    new_mode = (mode.value & ~0x0040) | 0x0080
+                    kernel32.SetConsoleMode(h_stdin, new_mode)
             except Exception:
                 pass
 
         last_ep = start_ep
         last_wr = float(self._ckpt_meta.get("winrate", 0.0))
+        recent_damages: list[float] = []
+        recent_survivals: list[float] = []
 
         try:
             waiting_for_battle = False
@@ -368,25 +521,48 @@ class AsyncRLRunner:
                             break
                         time.sleep(0.25)
 
-                self._is_resetting = True
+                updates_before_ep = self.trainer.update_steps
+                # Открываем окно обучения строго на время перезагрузки и заставки "Wallop!" внутри env.reset()
+                if len(self.buffer) >= warmup_steps and not self.dry_run:
+                    self._open_training_window(duration_sec=3.1, max_updates=3)
+                    if last_applied_ts > 1.05:
+                        self.env.set_time_scale(1.0)
+                        last_applied_ts = 1.0
+
                 try:
                     obs, info = self.env.reset(options={"attempt": ep - 1})
                 finally:
-                    self._is_resetting = False
+                    self._close_training_window()
+
+                if self.dry_run:
+                    self._open_training_window(duration_sec=0.15, max_updates=1)
+                    time.sleep(0.1)
+                    self._close_training_window()
+
+                if self._weights_dirty:
+                    self._sync_actor_weights_to_cpu(blocking=True)
+
                 self._current_level_mode = info.get("level_mode", "Level")
-                hidden = self.trainer.encoder.init_hidden(1, self.trainer.device)
+                is_explore_boost = (ep % 12 == 0) and (len(self.buffer) >= warmup_steps)
+                hidden = self.env_encoder.init_hidden(1, self._actor_device)
                 done = False
                 ep_steps = 0
+                combat_steps = 0
+                first_combat_timer: Optional[float] = None
                 max_ep_timer = 0.0
                 ep_start_t = time.perf_counter()
+                recent_ig_steps.clear()
 
                 while not done and not self._stop_event.is_set():
+                    step_cycle_t0 = time.perf_counter()
                     # Проверка заморозки CNN на первых N шагах трансфера
                     if self.freeze_cnn_steps > 0:
                         self.trainer.set_cnn_frozen(total_steps < self.freeze_cnn_steps)
 
                     # Проверка аппаратных лимитов (температура GPU и RAM)
-                    cur_p95 = float(np.percentile(recent_latencies, 95)) if len(recent_latencies) >= 10 else 0.0
+                    cur_p95 = 0.0
+                    if len(recent_latencies) >= 10 and (time.monotonic() - self.guard._last_check_time) >= self.guard.check_interval:
+                        cur_p95 = float(np.percentile(recent_latencies, 95))
                     hw = self.guard.check(step_latency_ms=cur_p95)
                     self._batch_scale = hw.batch_scale
                     # Гарантируем минимум 1 ГБ (~100 000 сжатых шагов) под буфер в любом случае
@@ -397,45 +573,128 @@ class AsyncRLRunner:
                         time.sleep(1.0)
                         continue
 
-                    if not self.dry_run and abs(hw.time_scale - last_applied_ts) >= 0.2:
-                        self.env.set_time_scale(hw.time_scale)
-                        last_applied_ts = hw.time_scale
+                    # Двусторонний регулятор скорости по боевой герцовке (строгий минимум >= 15.0 Hz-ig)
+                    target_ts = hw.time_scale
+                    now_mono = time.monotonic()
+                    if not self._is_training_window and len(recent_ig_steps) >= 10 and (now_mono - last_ts_change_t) >= 2.5:
+                        ig_dt = recent_ig_steps[-1][0] - recent_ig_steps[0][0]
+                        if ig_dt > 0.15:
+                            live_ig_hz = (len(recent_ig_steps) - 1) / ig_dt
+                            if live_ig_hz < 15.0 and last_applied_ts > self.guard.min_multiplier:
+                                reduced = max(self.guard.min_multiplier, round(last_applied_ts - 0.25, 2))
+                                target_ts = reduced
+                                self.guard._time_scale = reduced
+                            elif (
+                                live_ig_hz >= 21.0
+                                and hw.reason == "OK"
+                                and (now_mono - last_ts_change_t) >= 4.0
+                            ):
+                                boosted = min(self.guard.max_multiplier, round(last_applied_ts + 0.25, 2))
+                                if boosted > target_ts:
+                                    target_ts = boosted
+                                    self.guard._time_scale = boosted
 
-                    # Быстрый инференс Actor под блокировкой GPU
-                    with self._gpu_lock:
-                        action, hidden, attn_map = self.trainer.select_action(
-                            obs["frames"], obs["hud"], hidden, level_mode=self._current_level_mode
-                        )
+                    if not self.dry_run and abs(target_ts - last_applied_ts) >= 0.2:
+                        self.env.set_time_scale(target_ts)
+                        last_applied_ts = target_ts
+                        last_ts_change_t = now_mono
 
+                    # 1. Замер чистого времени инференса Actor на CPU (без ожидания GPU Learner -> 0 фризов в бою)
+                    t0_gpu = time.perf_counter()
+                    with torch.inference_mode():
+                        f_t = torch.from_numpy(obs["frames"]).unsqueeze(0)
+                        h_t = torch.from_numpy(obs["hud"]).unsqueeze(0)
+                        feat, hidden, _, attn_t = self.env_encoder(f_t, h_t, hidden)
+                        if is_explore_boost:
+                            logits_list = self.env_actor.forward_logits(feat, level_mode=self._current_level_mode)
+                            action = [
+                                int(torch.distributions.Categorical(logits=lg / 1.65).sample().item())
+                                for lg in logits_list
+                            ]
+                        else:
+                            actions_t, _, _ = self.env_actor.sample(feat, level_mode=self._current_level_mode, deterministic=False)
+                            action = actions_t.squeeze(0).tolist()
+                        attn_map = attn_t.squeeze(0).squeeze(0).numpy() if (ep_steps % 2 == 0) else None
+                    recent_gpu_ms.append((time.perf_counter() - t0_gpu) * 1000.0)
+
+                    # 2. Замер чистого времени шага Unity + C#-моста + iGPU
+                    t0_unity = time.perf_counter()
                     next_obs, reward, term, trunc, step_info = self.env.step(action)
+                    recent_unity_ms.append((time.perf_counter() - t0_unity) * 1000.0)
+
+                    tel_step = step_info.get("telemetry", {})
                     cur_t = float(step_info.get("episode_timer", 0.0))
-                    if cur_t > max_ep_timer:
-                        max_ep_timer = cur_t
-                    actual_spd = float(step_info.get("telemetry", {}).get("actual_time_scale", last_applied_ts))
+                    combat_active = bool(tel_step.get("combat_active", False)) or (cur_t >= 2.2)
+
+                    # Запрашиваем подготовку свежих весов в Learner и применяем готовый снимок без ожидания замка
+                    if self._ready_actor_sd is not None:
+                        self._sync_actor_weights_to_cpu(blocking=False)
+                    elif self._weights_dirty and (ep_steps % 25 == 0):
+                        self._want_sync = True
+
+                    # Закрываем окно обучения при старте боя или по истечении таймаута
+                    if self._is_training_window and (combat_active or time.monotonic() >= self._train_window_until) and not self.dry_run:
+                        self._is_training_window = False
+                        recent_ig_steps.clear()
+                        restore_ts = min(self.guard.max_multiplier, max(self.guard.min_multiplier, self.guard._time_scale))
+                        self.env.set_time_scale(restore_ts)
+                        last_applied_ts = restore_ts
+                        last_ts_change_t = time.monotonic()
+
+                    if combat_active and cur_t > 0.0:
+                        # Игнорируем старый таймер прошлого раунда на первом тике после ресета
+                        if first_combat_timer is None:
+                            if cur_t < 1.5:
+                                first_combat_timer = cur_t
+                        elif cur_t >= first_combat_timer:
+                            if cur_t > max_ep_timer:
+                                max_ep_timer = cur_t
+                            recent_ig_steps.append((cur_t, time.perf_counter()))
+                    actual_spd = float(tel_step.get("actual_time_scale", last_applied_ts))
                     if actual_spd <= 1.15:
-                        self._attn_mm[0] = 1
-                        self._attn_mm[1:] = np.ascontiguousarray(attn_map, dtype=np.float32).tobytes()
+                        if attn_map is not None:
+                            self._attn_mm[0] = 1
+                            self._attn_mm[1:] = np.ascontiguousarray(attn_map, dtype=np.float32).tobytes()
                     else:
                         self._attn_mm[0] = 0
                     done = term or trunc
+                    if done and last_applied_ts > 1.05 and not self.dry_run:
+                        self.env.set_time_scale(1.0)
+                        last_applied_ts = 1.0
                     self._current_level_mode = step_info.get("level_mode", self._current_level_mode)
                     if step_info.get("manual_exit", False):
                         waiting_for_battle = True
                         break
 
+                    # 3. Замер чистого времени CPU (JPEG-сжатие + запись в буфер ОЗУ)
+                    t0_cpu = time.perf_counter()
                     cur_rgb = np.transpose(obs["frames"][-3:], (1, 2, 0))
+                    recorded_action = step_info.get("applied_action", action)
+                    cur_phase_id = int(tel_step.get("phase", 1))
                     self.buffer.add(
                         latest_rgb=cur_rgb,
                         hud=obs["hud"],
-                        action=action,
+                        action=recorded_action,
                         reward=reward,
                         done=done,
+                        phase_id=cur_phase_id,
                     )
+                    recent_cpu_ms.append((time.perf_counter() - t0_cpu) * 1000.0)
 
                     obs = next_obs
                     total_steps += 1
                     ep_steps += 1
+                    if combat_active:
+                        combat_steps += 1
                     recent_latencies.append(step_info["step_latency_ms"])
+
+                    # Строгое выравнивание полного шага (GPU + Unity + CPU) под target_step_hz (20.0 Hz)
+                    if not self.dry_run and not done:
+                        cur_ts = max(0.5, actual_spd)
+                        target_cycle_dt = self.env.step_interval_sec / cur_ts
+                        cycle_elapsed = time.perf_counter() - step_cycle_t0
+                        if cycle_elapsed < target_cycle_dt:
+                            time.sleep(target_cycle_dt - cycle_elapsed)
 
                     if self.hot_cfg.reload():
                         self.guard._load_config()
@@ -447,6 +706,7 @@ class AsyncRLRunner:
 
                 # Пропускаем технические 1-шаговые обрывки перезагрузки сцены
                 if ep_steps < 2:
+                    self._close_training_window()
                     continue
 
                 # Итоги эпизода
@@ -464,14 +724,33 @@ class AsyncRLRunner:
                 ep_dur = max(0.05, time.perf_counter() - ep_start_t)
                 sps = ep_steps / ep_dur
                 end_timer = float(tel_end.get("episode_timer", 0.0))
-                final_timer = max(max_ep_timer, end_timer)
-                ingame_sec = final_timer if final_timer > 0.0 else (ep_steps / 60.0)
-                ingame_sps = ep_steps / max(0.05, ingame_sec)
+                final_timer = max(max_ep_timer, end_timer) if (first_combat_timer is not None and end_timer >= first_combat_timer) else max_ep_timer
+                if first_combat_timer is not None and final_timer > first_combat_timer + 0.2 and combat_steps > 2:
+                    active_ig_sec = final_timer - first_combat_timer
+                    combat_hz = (combat_steps - 1) / active_ig_sec
+                    ingame_sec = active_ig_sec
+                else:
+                    ingame_sec = ep_dur * max(1.0, actual_spd)
+                    combat_hz = sps / max(1.0, actual_spd)
                 lm = self._last_learner_metrics
 
                 last_ep = ep
                 last_wr = wr
+                damage_pct = max(0.0, 100.0 - boss_left)
+                recent_damages.append(damage_pct)
+                recent_survivals.append(float(ingame_sec))
                 saved_notes = self.ckpt_mgr.update(self.trainer, boss_left, wr, ep, total_steps)
+                audit_batch = self.buffer.sample(8) if len(self.buffer) >= 128 else None
+                self.run_logger.check_and_log_snapshot(
+                    trainer=self.trainer,
+                    episode=ep,
+                    total_steps=total_steps,
+                    winrate=wr,
+                    recent_damages=recent_damages,
+                    last_metrics=lm,
+                    sample_batch=audit_batch,
+                    recent_survivals=recent_survivals,
+                )
                 self.metrics_db.log_episode({
                     "mode": "train",
                     "boss": self.boss or "current",
@@ -497,19 +776,34 @@ class AsyncRLRunner:
                     "is_warmup": len(self.buffer) < warmup_steps,
                 })
 
-                status = "WIN!" if won else f"BossHP: {boss_left:5.1f}%"
+                updates_total = self.trainer.update_steps
+                updates_in_pause = updates_total - updates_before_ep
+                gpu_p50 = float(np.percentile(recent_gpu_ms, 50)) if recent_gpu_ms else 0.0
+                uni_p50 = float(np.percentile(recent_unity_ms, 50)) if recent_unity_ms else 0.0
+                cpu_p50 = float(np.percentile(recent_cpu_ms, 50)) if recent_cpu_ms else 0.0
+
+                phase_hp_left = float(tel_end.get("phase_hp_percent", boss_left))
+                # Убираем микро-погрешность 98.5–99.9% при мгновенной смерти на анимации смены фазы
+                if phase_reached > 1 and phase_hp_left >= 98.5:
+                    phase_hp_left = 100.0
+                status = "WIN!" if won else f"Ph{phase_reached}: {phase_hp_left:5.1f}% (All:{boss_left:4.1f}%)"
                 save_str = f" | SAVED: {', '.join(saved_notes)}" if saved_notes else ""
                 f8_tag = " [F8]" if actual_spd + 0.15 < last_applied_ts else ""
+                if is_explore_boost:
+                    f8_tag += " [EXPLORE]"
                 print(
-                    f"Ep {ep:04d} | Steps: {total_steps:7d} (+{ep_steps:3d}, {ingame_sec:4.1f}s, {sps:4.1f}Hz / {ingame_sps:4.1f}Hz-ig) | {status} | "
-                    f"Rew: {ep_rew:6.2f} | Lat(p95): {p95:4.1f}ms | RAM: {ram_st['compressed_mb']:.1f}MB | "
-                    f"Speed: {actual_spd:.1f}x{f8_tag}{save_str}"
+                    f"Ep {ep:04d} | Steps: {total_steps:7d} (+{ep_steps:3d}, {ingame_sec:4.1f}s, {sps:4.1f}Hz / {combat_hz:4.1f}Hz-ig) | {status} | "
+                    f"Rew: {ep_rew:6.2f} | [GPU:{gpu_p50:3.1f}ms | Unity:{uni_p50:4.1f}ms | CPU:{cpu_p50:3.1f}ms] | "
+                    f"Speed: {actual_spd:.1f}x | Upd: {updates_total} (+{updates_in_pause}){f8_tag}{save_str}"
                 )
                 if ep % 10 == 0 and lm:
+                    a1 = lm.get("alpha_ph1", lm.get("alpha", 0.0))
+                    a2 = lm.get("alpha_ph2", lm.get("alpha", 0.0))
+                    a3 = lm.get("alpha_ph3", lm.get("alpha", 0.0))
                     print(
-                        f"   [Diag] Буфер в ОЗУ: {int(ram_st['size']):,} шагов | Обновлений GPU: {int(lm.get('update_steps', 0)):,} | "
-                        f"Возраст батча: ~{int(lm.get('avg_age_steps', 0)):,} шагов назад | "
-                        f"Боевых примеров в батче: {lm.get('combat_share_pct', 0.0):.0f}% | MeanRew: {lm.get('batch_mean_rew', 0.0):+.3f}"
+                        f"   [Diag] Буфер: {int(ram_st['size']):,} | Upd: {int(lm.get('update_steps', 0)):,} | "
+                        f"Возраст: ~{int(lm.get('avg_age_steps', 0)):,} | Боевых: {lm.get('combat_share_pct', 0.0):.0f}% | "
+                        f"Alpha(Ph1/2/3): {a1:.3f}/{a2:.3f}/{a3:.3f} | MeanRew: {lm.get('batch_mean_rew', 0.0):+.3f}"
                     )
         except KeyboardInterrupt:
             print("\n[Train] Остановка пользователем (Ctrl+C)...")
@@ -520,10 +814,11 @@ class AsyncRLRunner:
                     ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
                 except Exception:
                     pass
+            self._is_training_window = False
             self._stop_event.set()
             learner_thread.join(timeout=2.0)
             self.trainer.save_checkpoint(
-                "checkpoints/latest.pt",
+                self.run_logger.checkpoints_dir / "latest.pt",
                 extra_meta={
                     "episode": int(last_ep),
                     "total_steps": int(total_steps),
@@ -538,6 +833,7 @@ class AsyncRLRunner:
                 pass
             self.env.close()
             self.guard.shutdown()
+            self.metrics_db.close()
     def run_eval(self, num_episodes: int = 20) -> None:
         """Честный прогон на 1.0x скорости через BetterCam + vgamepad."""
         print(f"[Eval] Честный прогон ({num_episodes} попыток, скорость 1.0x)...")
@@ -597,6 +893,92 @@ def _run_dry_test() -> None:
     print("ИНТЕГРАЦИОННЫЙ ТЕСТ ПРОЙДЕН УСПЕШНО!")
 
 
+def _interactive_launcher(args: argparse.Namespace) -> argparse.Namespace:
+    """Интерактивное меню выбора параметров при запуске python main.py без аргументов."""
+    print("=" * 64)
+    print("CUPHEAD RL AGENT — МЕНЮ ЗАПУСКА")
+    print("=" * 64)
+
+    # 1. Выбор режима
+    print("1. Выберите режим работы:")
+    print("   [1] train   — обучение нейросети (по умолчанию)")
+    print("   [2] eval    — честная проверка на 1.0x (BetterCam + vgamepad)")
+    print("   [3] dry-run — автономный тест без игры")
+    mode_choice = input("Ваш выбор [1/2/3] (Enter = 1): ").strip()
+    if mode_choice == "2":
+        args.mode = "eval"
+    elif mode_choice == "3":
+        args.mode = "dry-run"
+    else:
+        args.mode = "train"
+
+    if args.mode == "dry-run":
+        return args
+
+    # 2. Выбор босса
+    boss_in = input("\n2. Имя босса для телепортации (напр. Veggies, Slime, Frogs; Enter = текущий): ").strip()
+    args.boss = boss_in if boss_in else None
+
+    # 3. Dashboard
+    dash_in = input("\n3. Открывать окно графиков Dashboard? [y/n] (Enter = y): ").strip().lower()
+    args.dashboard = dash_in not in ("n", "no", "н", "нет", "0")
+
+    # 4. Чекпоинт или старт с нуля (ищем в runs/run_XXX/checkpoints и в старой папке checkpoints/)
+    ckpt_candidates: list[Path] = []
+    if Path("runs").exists():
+        ckpt_candidates.extend(Path("runs").glob("run_*/checkpoints/*.pt"))
+    if Path("checkpoints").exists():
+        ckpt_candidates.extend(Path("checkpoints").glob("*.pt"))
+    ckpt_files = sorted(ckpt_candidates, key=lambda p: p.stat().st_mtime, reverse=True)
+
+    if args.mode == "train":
+        print("\n4. Откуда начать обучение?")
+        print("   [1] Начать обучение С НУЛЯ (по умолчанию)")
+        print("   [2] Продолжить с сохранённого ЧЕКПОИНТА")
+        start_choice = input("Ваш выбор [1/2] (Enter = 1): ").strip() or "1"
+
+        if start_choice == "1":
+            args.checkpoint = None
+            print("   [OK] Старт с нуля: будет создана новая изолированная папка в runs/.")
+        else:
+            if not ckpt_files:
+                print("   [Info] В папке checkpoints/ нет сохранённых моделей. Запуск с нуля.")
+                args.checkpoint = None
+            else:
+                print("\n   Доступные чекпоинты (от новых к старым):")
+                for idx, f in enumerate(ckpt_files, start=1):
+                    mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(f.stat().st_mtime))
+                    size_mb = f.stat().st_size / (1024 * 1024)
+                    print(f"   [{idx}] {f.name:<22} ({size_mb:5.1f} МБ | {mtime_str})")
+                sel = input(f"   Выберите номер чекпоинта [1..{len(ckpt_files)}] (Enter = 1): ").strip()
+                try:
+                    chosen_idx = int(sel) - 1 if sel else 0
+                    chosen_idx = max(0, min(len(ckpt_files) - 1, chosen_idx))
+                    args.checkpoint = str(ckpt_files[chosen_idx])
+                except ValueError:
+                    args.checkpoint = str(ckpt_files[0])
+                print(f"   [OK] Выбран чекпоинт: {args.checkpoint}")
+    else:
+        # Для eval обязательно выбираем чекпоинт
+        if ckpt_files:
+            print("\n4. Выберите чекпоинт для проверки (EVAL):")
+            for idx, f in enumerate(ckpt_files, start=1):
+                mtime_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(f.stat().st_mtime))
+                print(f"   [{idx}] {f.name:<22} ({mtime_str})")
+            sel = input(f"   Выберите номер [1..{len(ckpt_files)}] (Enter = 1): ").strip()
+            try:
+                chosen_idx = int(sel) - 1 if sel else 0
+                chosen_idx = max(0, min(len(ckpt_files) - 1, chosen_idx))
+                args.checkpoint = str(ckpt_files[chosen_idx])
+            except ValueError:
+                args.checkpoint = str(ckpt_files[0])
+        else:
+            print("   [Warn] Чекпоинты не найдены, запускаю eval со случайными весами.")
+
+    print("=" * 64 + "\n")
+    return args
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Cuphead RL Agent (v8.3)")
     parser.add_argument("mode", nargs="?", default="train", choices=["train", "eval", "dry-run"], help="Режим работы")
@@ -608,14 +990,14 @@ def main() -> None:
     parser.add_argument("--dashboard", action="store_true", help="Открыть нативное окно графиков DearPyGui")
     args = parser.parse_args()
 
+    if len(sys.argv) == 1:
+        args = _interactive_launcher(args)
+
     if args.mode == "dry-run":
         _run_dry_test()
         return
 
-    dash = DashboardProcess("metrics.db", args.config) if args.dashboard else None
-    if dash is not None:
-        dash.start()
-
+    dash: Optional[DashboardProcess] = None
     try:
         runner = AsyncRLRunner(
             config_path=args.config,
@@ -624,6 +1006,9 @@ def main() -> None:
             checkpoint=args.checkpoint,
             freeze_cnn_steps=args.freeze_cnn_steps,
         )
+        if args.dashboard:
+            dash = DashboardProcess(str(runner.run_logger.db_path), args.config)
+            dash.start()
         if args.mode == "train":
             runner.run_train(max_episodes=args.episodes)
         else:

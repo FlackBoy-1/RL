@@ -7,6 +7,7 @@ training/seq_buffer.py — Сжатый кольцевой буфер после
 - Поддерживает запрет расширения (allow_growth=False) по команде RAM Guard и считает точный compression_ratio.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 from typing import Any, Optional, Sequence
@@ -46,12 +47,15 @@ class SequenceReplayBuffer:
         self._rewards = np.zeros(self.capacity, dtype=np.float32)
         self._dones = np.zeros(self.capacity, dtype=np.bool_)
         self._episode_ids = np.full(self.capacity, -1, dtype=np.int64)
+        self._phase_ids = np.ones(self.capacity, dtype=np.uint8)
 
         self._ptr: int = 0
         self._size: int = 0
+        self.total_added: int = 0
         self._current_episode_id: int = 0
         self._total_compressed_bytes: int = 0
         self.allow_growth: bool = True
+        self._decode_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="JpegDecode")
 
     def _encode_jpeg(self, rgb_frame: np.ndarray) -> bytes:
         arr = np.ascontiguousarray(rgb_frame, dtype=np.uint8)
@@ -69,6 +73,7 @@ class SequenceReplayBuffer:
         action: Sequence[int],
         reward: float,
         done: bool,
+        phase_id: int = 1,
     ) -> None:
         """Добавляет один шаг среды в кольцевой буфер."""
         jpeg_data = self._encode_jpeg(latest_rgb)
@@ -95,10 +100,12 @@ class SequenceReplayBuffer:
             self._rewards[idx] = float(reward)
             self._dones[idx] = bool(done)
             self._episode_ids[idx] = self._current_episode_id
+            self._phase_ids[idx] = max(1, min(3, int(phase_id)))
 
             if done:
                 self._current_episode_id += 1
 
+            self.total_added += 1
             if self.allow_growth or self._size <= self.seq_len + self.stack_size:
                 self._ptr = (self._ptr + 1) % self.capacity
                 self._size = min(self._size + 1, self.capacity)
@@ -129,10 +136,10 @@ class SequenceReplayBuffer:
         if self._size < total_span + self.stack_size:
             return False
 
-        # Защита от пересечения головы кольцевого буфера (места перезаписи)
-        if self._size == self.capacity:
+        # Защита от пересечения головы кольцевого буфера (места перезаписи) при любом кольцевом режиме
+        if self._size == self.capacity or not self.allow_growth:
             for offset in range(-self.stack_size, total_span):
-                pos = (start_idx + offset) % self.capacity
+                pos = (start_idx + offset) % self._size
                 if pos == self._ptr:
                     return False
 
@@ -140,8 +147,10 @@ class SequenceReplayBuffer:
         if ep_first < 0:
             return False
 
-        # Все шаги последовательности (включая последний next_obs при offset == seq_len) должны быть из одного эпизода
-        for offset in range(1, self.seq_len + 1):
+        # Проверяем принадлежность к одному эпизоду строго внутри самой последовательности [0 .. seq_len - 1].
+        # Шаг с offset == seq_len (next_obs для последнего перехода) может относиться уже к следующему эпизоду,
+        # если последний переход (offset == seq_len - 1) завершился смертью/победой (done == True) — в sample() он корректно дублируется.
+        for offset in range(1, self.seq_len):
             pos = (start_idx + offset) % self._size
             if self._episode_ids[pos] != ep_first:
                 return False
@@ -170,30 +179,62 @@ class SequenceReplayBuffer:
             if self._size < self.seq_len + self.stack_size + 2:
                 raise RuntimeError(f"Недостаточно шагов в буфере для сэмплирования: {self._size}")
 
-            combat_starts: list[int] = []
+            combat_by_phase: dict[int, list[int]] = {1: [], 2: [], 3: []}
             any_starts: list[int] = []
-            max_tries = batch_size * 80
+            max_tries = batch_size * 250
 
+            is_ring = (self._size == self.capacity) or (not self.allow_growth)
+            max_cand = self._size if is_ring else (self._size - self.seq_len - 1)
+            min_cand = 0 if is_ring else self.stack_size
             for _ in range(max_tries):
-                cand = int(self._rng.integers(self.stack_size, self._size - self.seq_len - 1))
+                cand = int(self._rng.integers(min_cand, max_cand))
                 if not self._is_valid_start(cand):
                     continue
                 any_starts.append(cand)
-                # Проверяем, был ли в этом отрезке позитивный боевой опыт (награда > 0.02)
-                seg_rew = 0.0
+
+                age_steps = (self._ptr - cand) % self._size
+                freshness_prob = max(0.15, 1.0 - (age_steps / max(1.0, float(self._size))) * 0.85)
+                if float(self._rng.random()) > freshness_prob:
+                    continue
+
+                seg_abs_rew = 0.0
+                has_terminal = False
+                max_ph = 1
                 for off in range(self.seq_len):
-                    seg_rew += float(self._rewards[(cand + off) % self._size])
-                if seg_rew > 0.02:
-                    combat_starts.append(cand)
-                if len(combat_starts) >= batch_size // 2 and len(any_starts) >= batch_size:
+                    p_off = (cand + off) % self._size
+                    seg_abs_rew += abs(float(self._rewards[p_off]))
+                    if self._dones[p_off]:
+                        has_terminal = True
+                    ph_v = int(self._phase_ids[p_off])
+                    if ph_v > max_ph:
+                        max_ph = ph_v
+                if seg_abs_rew > 0.5 or has_terminal:
+                    combat_by_phase[min(3, max_ph)].append(cand)
+                if (
+                    sum(len(v) for v in combat_by_phase.values()) >= batch_size
+                    and len(any_starts) >= batch_size
+                ):
                     break
 
             if not any_starts:
                 raise RuntimeError("Не удалось найти непрерывную последовательность без разрыва эпизода.")
 
-            # 50% батча — из удачных боевых отрезков, 50% — из всего буфера
+            # Стратифицированная боевая половина батча по достигнутым фазам (защита от катастрофического забывания Фазы 1)
             target_combat = batch_size // 2
-            chosen_combat = combat_starts[:target_combat]
+            chosen_combat: list[int] = []
+            active_phases = [ph for ph in (3, 2, 1) if combat_by_phase[ph]]
+            if active_phases:
+                idx_rr = 0
+                while len(chosen_combat) < target_combat:
+                    ph_k = active_phases[idx_rr % len(active_phases)]
+                    if combat_by_phase[ph_k]:
+                        chosen_combat.append(combat_by_phase[ph_k].pop(0))
+                    else:
+                        active_phases = [ph for ph in active_phases if combat_by_phase[ph]]
+                        if not active_phases:
+                            break
+                    idx_rr += 1
+
             valid_starts.extend(chosen_combat)
             for c in any_starts:
                 if len(valid_starts) >= batch_size:
@@ -214,67 +255,69 @@ class SequenceReplayBuffer:
                     needed_indices.add((s + step) % self._size)
 
             jpeg_snapshot = {idx: self._jpeg_frames[idx] for idx in needed_indices}
-            hud_snap = self._hud.copy()
-            act_snap = self._actions.copy()
-            rew_snap = self._rewards.copy()
-            done_snap = self._dones.copy()
-            ep_snap = self._episode_ids.copy()
+            hud_snap = {idx: self._hud[idx].copy() for idx in needed_indices}
+            act_snap = {idx: self._actions[idx].copy() for idx in needed_indices}
+            rew_snap = {idx: float(self._rewards[idx]) for idx in needed_indices}
+            done_snap = {idx: bool(self._dones[idx]) for idx in needed_indices}
+            ep_snap = {idx: int(self._episode_ids[idx]) for idx in needed_indices}
+            phase_snap = {idx: int(self._phase_ids[idx]) for idx in needed_indices}
             buf_size = self._size
-        # Декодируем только уникальные кадры (один кадр может входить сразу в 4 стека)
-        decoded_chw: dict[int, np.ndarray] = {}
-        for idx, jb in jpeg_snapshot.items():
-            rgb = self._decode_jpeg(jb)  # (144, 256, 3)
-            decoded_chw[idx] = np.transpose(rgb, (2, 0, 1))  # (3, 144, 256)
+        # Параллельное декодирование уникальных JPEG на 6 потоках (libjpeg-turbo отпускает GIL)
+        snap_items = list(jpeg_snapshot.items())
+        decoded_list = list(self._decode_pool.map(lambda kv: np.transpose(self._decode_jpeg(kv[1]), (2, 0, 1)), snap_items))
+        decoded_chw: dict[int, np.ndarray] = {kv[0]: chw for kv, chw in zip(snap_items, decoded_list)}
 
         t_len = self.seq_len
-        frames_out = np.empty((batch_size, t_len, self.stack_size * 3, 144, 256), dtype=np.uint8)
-        next_frames_out = np.empty((batch_size, t_len, self.stack_size * 3, 144, 256), dtype=np.uint8)
+        total_seq_frames = t_len + self.stack_size  # T + 4 уникальных кадра на последовательность (42.5 МБ вместо 283 МБ)
+        raw_seq_out = np.empty((batch_size, total_seq_frames, 3, 144, 256), dtype=np.uint8)
         hud_out = np.empty((batch_size, t_len, 3), dtype=np.float32)
         next_hud_out = np.empty((batch_size, t_len, 3), dtype=np.float32)
         act_out = np.empty((batch_size, t_len, 4), dtype=np.int64)
         rew_out = np.empty((batch_size, t_len, 1), dtype=np.float32)
         done_out = np.empty((batch_size, t_len, 1), dtype=np.float32)
+        phase_out = np.ones((batch_size, t_len, 1), dtype=np.int64)
 
         for b_idx, start_idx in enumerate(valid_starts):
             ep_id = ep_snap[start_idx]
+            # Находим самый ранний кадр текущего эпизода среди [start_idx - 3 .. start_idx], чтобы не брать кадры из будущего
+            earliest_ep_chw = decoded_chw[start_idx]
+            for back_off in range(-self.stack_size + 1, 1):
+                bp = (start_idx + back_off) % buf_size
+                if ep_snap.get(bp, -1) == ep_id and bp in decoded_chw:
+                    earliest_ep_chw = decoded_chw[bp]
+                    break
+
+            last_valid_chw = earliest_ep_chw
+            for seq_i, offset in enumerate(range(-self.stack_size + 1, t_len + 1)):
+                p = (start_idx + offset) % buf_size
+                if ep_snap.get(p, -1) == ep_id and p in decoded_chw:
+                    prev_p = (p - 1) % buf_size
+                    if offset == t_len and done_snap.get(prev_p, False):
+                        pass
+                    else:
+                        last_valid_chw = decoded_chw[p]
+                raw_seq_out[b_idx, seq_i] = last_valid_chw
+
             for t in range(t_len):
                 cur_pos = (start_idx + t) % buf_size
                 nxt_pos = (start_idx + t + 1) % buf_size
-
-                # Собираем стек из 4 кадров (если начало эпизода — дублируем первый кадр эпизода)
-                stack_cur = []
-                first_valid_chw = decoded_chw[cur_pos]
-                for back in range(self.stack_size - 1, -1, -1):
-                    p = (cur_pos - back) % buf_size
-                    if ep_snap[p] == ep_id and p in decoded_chw:
-                        first_valid_chw = decoded_chw[p]
-                        stack_cur.append(first_valid_chw)
-                    else:
-                        stack_cur.append(first_valid_chw)
-                frames_out[b_idx, t] = np.concatenate(stack_cur, axis=0)
-
-                # Следующий стек сдвигается на 1 кадр вперёд
-                next_chw = decoded_chw[nxt_pos] if (not done_snap[cur_pos] and nxt_pos in decoded_chw) else stack_cur[-1]
-                next_stack = stack_cur[1:] + [next_chw]
-                next_frames_out[b_idx, t] = np.concatenate(next_stack, axis=0)
-
                 hud_out[b_idx, t] = hud_snap[cur_pos]
                 next_hud_out[b_idx, t] = hud_snap[nxt_pos] if not done_snap[cur_pos] else hud_snap[cur_pos]
                 act_out[b_idx, t] = act_snap[cur_pos]
                 rew_out[b_idx, t, 0] = rew_snap[cur_pos]
                 done_out[b_idx, t, 0] = 1.0 if done_snap[cur_pos] else 0.0
+                phase_out[b_idx, t, 0] = phase_snap[cur_pos]
 
         return {
-            "frames": frames_out,
-            "next_frames": next_frames_out,
+            "raw_seq_frames": raw_seq_out,
             "hud": hud_out,
             "next_hud": next_hud_out,
             "actions": act_out,
             "rewards": rew_out,
             "dones": done_out,
+            "phase_ids": phase_out,
             "avg_age_steps": np.array(avg_age_steps, dtype=np.float32),
             "combat_share_pct": np.array(combat_share_pct, dtype=np.float32),
-
         }
 
 
@@ -305,8 +348,7 @@ if __name__ == "__main__":
     batch = buf.sample(batch_size=8)
     dt_ms = (time.perf_counter() - t0) * 1000.0
 
-    assert batch["frames"].shape == (8, 24, 12, 144, 256) and batch["frames"].dtype == np.uint8
-    assert batch["next_frames"].shape == (8, 24, 12, 144, 256)
+    assert batch["raw_seq_frames"].shape == (8, 28, 3, 144, 256) and batch["raw_seq_frames"].dtype == np.uint8
     assert batch["hud"].shape == (8, 24, 3)
     assert batch["actions"].shape == (8, 24, 4)
     assert batch["rewards"].shape == (8, 24, 1)
@@ -314,5 +356,5 @@ if __name__ == "__main__":
     # Внутри последовательности dones[0..22] должны быть 0 (нет разрыва эпизода)
     assert batch["dones"][:, :-1, 0].sum() == 0.0, "Обнаружен разрыв эпизода внутри последовательности!"
 
-    print(f"Сэмплирование батча (8 x 24 шагов = 192 шага): {dt_ms:.2f} мс | Форма frames: {batch['frames'].shape}")
+    print(f"Сэмплирование батча (8 x 24 шагов = 192 шага): {dt_ms:.2f} мс | Форма raw_seq_frames: {batch['raw_seq_frames'].shape}")
     print("SMOKE-ТЕСТ ПРОЙДЕН УСПЕШНО!")

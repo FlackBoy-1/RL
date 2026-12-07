@@ -177,17 +177,25 @@ class TwinQCritic(nn.Module):
         return vec
 
     def forward_probs(
-        self, features: torch.Tensor, probs_list: list[torch.Tensor]
+        self, features: torch.Tensor, probs_list: list[torch.Tensor], denorm: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Дифференцируемый проход критика по распределению вероятностей политики (для обучения Actor)."""
-        vec = torch.cat([p.float() for p in probs_list], dim=-1)
+        """Straight-Through дифференцируемый проход критика (исключает OOD-искажение на непрерывных probs)."""
+        st_parts = []
+        for p in probs_list:
+            pf = p.float()
+            idx = torch.argmax(pf, dim=-1)
+            hard = F.one_hot(idx, num_classes=pf.shape[-1]).float()
+            st_parts.append(hard - pf.detach() + pf)
+        vec = torch.cat(st_parts, dim=-1)
         if vec.shape[-1] < 12:
             pad = torch.zeros(*vec.shape[:-1], 12 - vec.shape[-1], device=vec.device, dtype=vec.dtype)
             vec = torch.cat([vec, pad], dim=-1)
         inp = torch.cat([features.float(), vec], dim=-1)
         q1 = self.q1_head(self.q1_trunk(inp))
         q2 = self.q2_head(self.q2_trunk(inp))
-        return self.q1_head.denormalize(q1), self.q2_head.denormalize(q2)
+        if denorm:
+            return self.q1_head.denormalize(q1), self.q2_head.denormalize(q2)
+        return q1, q2
 
     def forward(
         self, features: torch.Tensor, actions: torch.Tensor, level_mode: str = "Level"

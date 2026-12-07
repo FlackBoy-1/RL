@@ -1,122 +1,129 @@
-# Hyperparameters for Recurrent Multi-Discrete SAC Agent (Cuphead RL)
-# Target Hardware: Intel i5-11400 + 16GB RAM + NVIDIA RTX 3050 (8GB VRAM)
-
-# === ENVIRONMENT SETTINGS ===
 env:
-  render_mode: "human"  # None/Human/Automatic
-  frame_skip: 2  # Physics at 60Hz -> 30 steps/sec in game time
-  screen_resolution: [256, 144]  # RGB captured via AsyncGPUReadback (TRAIN) / BetterCam (EVAL)
-  stack_size: 4  # Sliding window: [I_{t-3}, I_{t-2}, I_{t-1}, I_t]
-  coord_conv: true  # Add normalized X/Y coordinate channels to input tensor
-
-# === MODEL ARCHITECTURE ===
+  render_mode: human
+  frame_skip: 2
+  screen_resolution:
+  - 256
+  - 144
+  stack_size: 4
+  coord_conv: true
+  target_step_hz: 20
+  max_episode_steps: 2800
 model:
   encoder:
-    type: "IMPALA-ResNet"
-    blocks: 3  # Residual Blocks with MaxPooling
-    feature_dim: 512  # z_t in R^512
+    type: IMPALA-ResNet
+    blocks: 3
+    feature_dim: 512
   attention:
     enabled: true
-    type: "spatial"  # Heatmap visualization on dashboard
+    type: spatial
   gru:
     enabled: true
-    hidden_size: 256  # Recurrent memory for 3-5 seconds horizon
-    reset_on_reset: true  # Force zero hidden_state on env.reset()
+    hidden_size: 256
+    reset_on_reset: true
   inverse_dynamics:
     enabled: true
-    weight: 0.15  # Auxiliary loss for background filtering
-
-# === REWARD ENGINE ===
+    weight: 0.35
 rewards:
-  boss_damage_scale: 0.10
-  minion_damage_scale: 0.006
-  minion_decay: 0.85            # Затухание при непрерывном фарме миньонов
-  phase_transition_bonus: 15.0  # Веховый бонус за смену фазы босса
-  parry_bonus: 2.0              # Бонус за успешное парирование
-  win_bonus: 50.0               # Бонус за полную победу над боссом
-  survival_bonus: 0.0           # Отключено: поощряем только реальный урон, парирования и победу
+  boss_damage_scale: 0.1
+  minion_damage_scale: 0.01
+  minion_decay: 0.85
+  phase_transition_bonus: 6.0
+  parry_bonus: 1.5
+  win_bonus: 35.0
+  survival_bonus: -0.002
   hp_penalties:
-    lost_3rd: -3.0
-    lost_2nd: -5.0
-    death: -15.0
+    lost_3rd: -4.0
+    lost_2nd: -6.0
+    death: -18.0
   time_penalty:
-    winrate_threshold: 0.50     # Включается при достижении 50% побед
-    penalty_per_step: 0.0       # Отключено, чтобы не ломать статистику PopArt при выходе на 50% побед
-
-# === TRAINING HYPERPARAMETERS ===
+    winrate_threshold: 0.5
+    penalty_per_step: 0.0
 training:
-  algorithm: "Recurrent Multi-Discrete SAC"
-  lr_encoder: 1.0e-4
-  lr_actor: 2e-4
-  lr_critic: 2e-4
-  lr_alpha: 2e-4
-  gamma: 0.985
-  tau: 0.005
-  init_alpha: 0.16
-  target_entropy_ratio: 0.35
-  batch_size: 10
-  seq_len: 20
-  burn_in_steps: 4
-  inverse_dynamics_weight: 0.15
-  popart_beta: 1e-4
-  grad_clip: 1.0
+  algorithm: Recurrent Multi-Discrete SAC
+  lr_encoder: 0.0003          # Архитектурный инвариант для IMPALA-ResNet; не поднимать выше 3e-4, чтобы не сорвать Inverse Dynamics
+  lr_actor: 3e-4
+  lr_critic: 3e-4
+  lr_alpha: 4e-4              # Плавная адаптация пофазной температуры энтропии (не форсировать, чтобы редкие фазы 2/3 дольше исследовались)
+  gamma: 0.99                 # Горизонт ~100 шагов (5 сек боя на 20 Hz) — не снижать ниже 0.985
+  n_step: 5                   # Многошаговый возврат (0.25 с) для быстрого проброса штрафов -18.0 за смерть и урона назад по времени
+  tau: 0.005                  # Стандартный коэффициент Polyak averaging
+  init_alpha: 0.045           # Стартовая температура
+  target_entropy_ratio: 0.35  # Финальная доля от max_entropy после 1000 апдейтов (~0.85 нат)
+  batch_size: 11              # Сбалансировано под seq_len=36 (11*36=396 кадров/батч — те же ~0.95с и ~2.4 ГБ VRAM на RTX 3050)
+  seq_len: 36                 # Расширенное окно памяти GRU (1.8 сек боя = 10 burn-in + 26 train) для длинных анимаций атак боссов
+  burn_in_steps: 10           # Прогрев скрытого состояния GRU (0.5 сек)
+  inverse_dynamics_weight: 0.35 # Вес вспомогательной задачи зрения
+  popart_beta: 1e-4           # Медленное сглаживание PopArt (устраняет дрейф popart_mu вверх на длинных прогонах)
+  grad_clip: 1.0              # Защита от взрыва градиентов в GRU
   update_freq: 1
-  warmup_steps: 2000
-
-# === ACTION SPACE (FACTORIZED LEVERS) ===
+  warmup_steps: 2000          # Прогрев с нуля (шагов)
+  resume_warmup_steps: 1500   # Минимальный добор свежих шагов в буфер при продолжении с чекпоинта
 actions:
   ground_boss_head:
-    horizontal: [None, Left, Right]  # 3 options
-    vertical: [None, Up, Down_Crouch]  # 3 options
-    jump_parry: [Released, Held]  # 2 options
-    special: [None, Dash, Lock, Super_EX]  # 4 options
-    total_logits: 12  # 3+3+2+4 = 12 logits instead of 256
+    horizontal:
+    - None
+    - Left
+    - Right
+    vertical:
+    - None
+    - Up
+    - Down_Crouch
+    jump_parry:
+    - Released
+    - Held
+    special:
+    - None
+    - Dash
+    - Lock
+    - Super_EX
+    total_logits: 12
   plane_head:
-    horizontal: [None, Left, Right]  # 3 options
-    vertical: [None, Up, Down]  # 3 options
-    special: [None, Shrink, Super_EX]  # 3 options
-    total_logits: 9  # 3+3+3 = 9 logits
-  always_on_fire: true  # Shoot button held 100% in combat
+    horizontal:
+    - None
+    - Left
+    - Right
+    vertical:
+    - None
+    - Up
+    - Down
+    special:
+    - None
+    - Shrink
+    - Super_EX
+    total_logits: 9
+  always_on_fire: true
   sticky_actions:
     enabled: true
-    horizontal_probability: 0.06  # 6% chance to repeat horizontal movement (TRAIN only)
-    jump_deterministic: true  # Jump lever is 100% deterministic
-
-# === BUFFER & MEMORY MANAGEMENT ===
+    horizontal_probability: 0.06
+    jump_deterministic: true
 buffer:
-  type: "Prioritized Sequence Replay Buffer"
-  max_size: 180000  # Unique compressed frames via JPEG (~1.8GB RAM total)
-  sequence_length: 20  # Burn-in (4 steps @ hidden_state=0) + Learning (16 steps)
-  jpeg_quality: 85  # Compression on-the-fly via simplejpeg
-  burn_in_steps: 4  # Strictly from zero hidden_state
-
-# === CHECKPOINT STRATEGY ("STAR") ===
+  type: Prioritized Sequence Replay Buffer
+  max_size: 80000
+  sequence_length: 36
+  jpeg_quality: 85
+  burn_in_steps: 10
 checkpoints:
   freeze_cnn_on_new_island: true
-  freeze_steps: 15000  # Freeze IMPALA-ResNet weights, train only GRU + heads
-  save_best_winrate: true  # Record best winrate over 50 attempts
-  save_best_damage: true  # Record best % boss HP dealt before first wins
-
-# === HARDWARE GUARD & RESOURCE MANAGEMENT ===
+  freeze_steps: 15000
+  save_best_winrate: true
+  save_best_damage: true
 hardware_guard:
-  mixed_precision: true  # torch.cuda.amp (float16)
-  target_gpu_temp: 72  # °C for safe overclocking threshold
-  target_cpu_temp: 75  # °C for safe overclocking threshold
-  max_gpu_temp: 80  # °C -> reduce speed (-0.5x)
-  max_cpu_temp: 85  # °C -> reduce speed (-0.5x)
+  mixed_precision: false
+  target_gpu_temp: 72
+  target_cpu_temp: 75
+  max_gpu_temp: 80
+  max_cpu_temp: 85
   time_scale_control:
     min_multiplier: 1.0
-    max_multiplier: 4.0
-    max_step_latency_ms: 5.0
-    step_increase: 0.25  # When safe
-    step_decrease: 0.5  # When overheating or lag detected
+    max_multiplier: 1.0
+    max_step_latency_ms: 23.0
+    step_increase: 0.25
+    step_decrease: 0.25
   ram_thresholds:
-    yellow: 2500  # MB free RAM -> Toast notification
-    orange: 1500  # MB free RAM -> Buffer stops expanding (overwrite mode)
-    red: 800  # MB free RAM -> Force gc.collect() + save emergency checkpoint
-
-# === DISTILLATION (FINAL MODEL) ===
+    yellow: 2500
+    orange: 1500
+    red: 800
 distillation:
   enabled: true
   kl_divergence_weight: 0.1
-  replay_per_expert: 50  # Collect 50 win replays per expert
+  replay_per_expert: 50

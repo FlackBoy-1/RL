@@ -6,6 +6,9 @@ namespace CupheadRLBridge
 {
     public static class GameControl
     {
+        internal static float LastRestartRealtime = -10f;
+        internal static float EpisodeDoneSinceRealtime = -1f;
+
         public static void RestartEpisode()
         {
             lock (Plugin.StateLock)
@@ -20,6 +23,9 @@ namespace CupheadRLBridge
                 Plugin.State.EpisodeTimer = 0f;
                 Plugin.State.AttemptCount++;
             }
+            LastRestartRealtime = Time.realtimeSinceStartup;
+            EpisodeDoneSinceRealtime = -1f;
+            Time.timeScale = 1f;
             if (Level.Current != null)
                 SceneLoader.LoadLevel(Level.Current.CurrentLevel, SceneLoader.Transition.Fade, SceneLoader.Icon.None, null);
             else
@@ -66,11 +72,14 @@ namespace CupheadRLBridge
     [HarmonyPatch(typeof(Level.Timeline), "DealDamage")]
     public static class Patch_Timeline_DealDamage
     {
+        internal static float LastTimelineDamage;
+
         private static void Postfix(Level.Timeline __instance, float damage)
         {
             if (damage <= 0f) return;
             lock (Plugin.StateLock)
             {
+                LastTimelineDamage += damage;
                 Plugin.State.PendingBossDamage += damage;
                 Plugin.State.BossHpMax = Mathf.Max(1f, __instance.health);
                 Plugin.State.BossHpCurrent = Mathf.Max(0f, __instance.health - __instance.damage);
@@ -80,14 +89,29 @@ namespace CupheadRLBridge
 
                 float hpRatio = Plugin.State.BossHpCurrent / Plugin.State.BossHpMax;
                 int currentPhase = 1;
-                if (__instance.events != null)
+                float phaseTop = 1.0f;
+                float phaseBottom = 0.0f;
+
+                if (__instance.events != null && __instance.events.Count > 0)
                 {
                     for (int i = 0; i < __instance.events.Count; i++)
                     {
-                        if (hpRatio <= __instance.events[i].percentage)
+                        float thresh = __instance.events[i].percentage;
+                        if (hpRatio <= thresh)
+                        {
                             currentPhase++;
+                            if (thresh < phaseTop) phaseTop = thresh;
+                        }
+                        else if (thresh > phaseBottom)
+                        {
+                            phaseBottom = thresh;
+                        }
                     }
                 }
+
+                float phaseSpan = Mathf.Max(0.001f, phaseTop - phaseBottom);
+                Plugin.State.PhaseHpPercent = Mathf.Clamp(((hpRatio - phaseBottom) / phaseSpan) * 100f, 0f, 100f);
+
                 if (currentPhase > Plugin.State.BossPhase)
                 {
                     Plugin.State.BossPhase = currentPhase;
@@ -105,10 +129,11 @@ namespace CupheadRLBridge
             if (damage <= 0f) return;
             lock (Plugin.StateLock)
             {
-                // OnDealDamage вызывается на каждый хит отдельно; вычитаем долю, уже учтённую в Timeline
-                float extraMinionDmg = damage - Plugin.State.PendingBossDamage;
-                if (extraMinionDmg > 0.001f && Plugin.State.PendingBossDamage <= 0.001f)
-                    Plugin.State.PendingMinionDamage += damage;
+                float bossMatched = Mathf.Min(damage, Patch_Timeline_DealDamage.LastTimelineDamage);
+                Patch_Timeline_DealDamage.LastTimelineDamage = Mathf.Max(0f, Patch_Timeline_DealDamage.LastTimelineDamage - bossMatched);
+                float extraMinionDmg = damage - bossMatched;
+                if (extraMinionDmg > 0.001f)
+                    Plugin.State.PendingMinionDamage += extraMinionDmg;
             }
         }
     }
@@ -199,10 +224,25 @@ namespace CupheadRLBridge
                     bool isDead = (stats != null && stats.Health <= 0);
                     if (lvl.Ending || isDead)
                     {
+                        if (!Plugin.State.EpisodeDone)
+                            GameControl.EpisodeDoneSinceRealtime = Time.realtimeSinceStartup;
                         Plugin.State.EpisodeDone = true;
                         Plugin.State.EpisodeWon = Level.Won;
                         Plugin.State.EpisodeActive = false;
                     }
+                }
+
+                // Страховка: если EpisodeDone висит > 4.5с и загрузка ещё не пошла — повторяем рестарт
+                float rt = Time.realtimeSinceStartup;
+                if (Plugin.State.Mode == BridgeMode.TRAIN
+                    && Plugin.State.EpisodeDone
+                    && GameControl.EpisodeDoneSinceRealtime > 0f
+                    && (rt - GameControl.EpisodeDoneSinceRealtime) > 4.5f
+                    && (rt - GameControl.LastRestartRealtime) > 2.5f
+                    && !SceneLoader.CurrentlyLoading)
+                {
+                    GameControl.LastRestartRealtime = rt;
+                    MainThreadDispatcher.Enqueue(() => GameControl.RestartEpisode());
                 }
             }
         }

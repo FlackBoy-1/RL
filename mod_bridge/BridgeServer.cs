@@ -145,6 +145,7 @@ namespace CupheadRLBridge
                 int s = ExtractInt(json, "special", 0);
                 float epRew = ExtractFloat(json, "ep_reward", float.NaN);
 
+                FrameCaptureWorker.PrepareNextFrameWait();
                 lock (Plugin.StateLock)
                 {
                     Plugin.State.ActHorizontal = h;
@@ -158,7 +159,9 @@ namespace CupheadRLBridge
                             Plugin.State.BestReward = epRew;
                     }
                 }
-                return "{\"type\":\"ack\",\"cmd\":\"action\",\"ok\":true}";
+                FrameCaptureWorker.WaitNextFrame(120);
+                isTelemetryReply = true;
+                return BuildTelemetryJson();
             }
 
             if (msgType == "query")
@@ -175,6 +178,10 @@ namespace CupheadRLBridge
                     Plugin.State.EpisodeDone = false;
                     Plugin.State.EpisodeWon = false;
                     Plugin.State.EpisodeActive = false;
+                    Plugin.State.BossHpCurrent = 0f;
+                    Plugin.State.BossHpMax = 1f;
+                    Plugin.State.PhaseHpPercent = 100f;
+                    Plugin.State.BossPhase = 1;
                     if (attempt >= 0)
                         Plugin.State.AttemptCount = attempt;
                 }
@@ -216,12 +223,13 @@ namespace CupheadRLBridge
             {
                 RLState s = Plugin.State;
                 float bossPct = s.BossHpMax > 0f ? (s.BossHpCurrent / s.BossHpMax) * 100f : 0f;
+                float phasePct = s.BossHpMax > 0f ? s.PhaseHpPercent : 100f;
 
                 string res = string.Format(
                     CultureInfo.InvariantCulture,
-                    "{{\"type\":\"telemetry\",\"hero_hp\":{0},\"super_meter\":{1:F2},\"is_grounded\":{2},\"scene\":\"{3}\",\"level_mode\":\"{4}\",\"phase\":{5},\"boss_hp_percent\":{6:F3},\"boss_damage\":{7:F3},\"minion_damage\":{8:F3},\"damage_taken\":{9},\"parries\":{10},\"phase_change\":{11},\"episode_active\":{12},\"episode_done\":{13},\"episode_won\":{14},\"manual_exit\":{15},\"in_level\":{16},\"is_paused\":{17},\"actual_time_scale\":{18:F2},\"attempt_id\":{19},\"episode_timer\":{20:F2}}}",
+                    "{{\"type\":\"telemetry\",\"hero_hp\":{0},\"super_meter\":{1:F2},\"is_grounded\":{2},\"scene\":\"{3}\",\"level_mode\":\"{4}\",\"phase\":{5},\"boss_hp_percent\":{6:F3},\"phase_hp_percent\":{7:F3},\"boss_damage\":{8:F3},\"minion_damage\":{9:F3},\"damage_taken\":{10},\"parries\":{11},\"phase_change\":{12},\"episode_active\":{13},\"episode_done\":{14},\"episode_won\":{15},\"manual_exit\":{16},\"in_level\":{17},\"combat_active\":{18},\"is_paused\":{19},\"actual_time_scale\":{20:F2},\"attempt_id\":{21},\"episode_timer\":{22:F2}}}",
                     s.PlayerHp, s.SuperMeter, s.IsGrounded ? "true" : "false",
-                    s.SceneName, s.LevelMode, s.BossPhase, bossPct,
+                    s.SceneName, s.LevelMode, s.BossPhase, bossPct, phasePct,
                     s.PendingBossDamage, s.PendingMinionDamage, s.PendingDamageTaken,
                     s.PendingParries, s.PendingPhaseChange ? "true" : "false",
                     s.EpisodeActive ? "true" : "false",
@@ -229,6 +237,7 @@ namespace CupheadRLBridge
                     s.EpisodeWon ? "true" : "false",
                     s.ManualExit ? "true" : "false",
                     s.IsInLevel ? "true" : "false",
+                    s.CombatActive ? "true" : "false",
                     s.IsPaused ? "true" : "false",
                     s.ActualTimeScale,
                     s.AttemptCount,
@@ -310,74 +319,131 @@ namespace CupheadRLBridge
 
         private RenderTexture _rt;
         private Texture2D _tex;
+        private Texture2D _smallTex;
         private IntPtr _hMap = IntPtr.Zero;
         private IntPtr _pView = IntPtr.Zero;
         private int _frameCounter;
+        private static readonly AutoResetEvent _frameRenderedEvent = new AutoResetEvent(false);
+        private CameraPostRenderHook _postHook;
+        private volatile bool _capturing = true;
+
+        private class CameraPostRenderHook : MonoBehaviour
+        {
+            public FrameCaptureWorker Owner;
+            private void OnPostRender()
+            {
+                if (Owner != null) Owner.CaptureFromActiveCamera();
+            }
+        }
+
+        public static void PrepareNextFrameWait()
+        {
+            _frameRenderedEvent.Reset();
+        }
+
+        public static void WaitNextFrame(int timeoutMs = 120)
+        {
+            if (PauseManager.state == PauseManager.State.Paused) return;
+            _frameRenderedEvent.WaitOne(timeoutMs);
+        }
 
         private void Start()
         {
             _rt = new RenderTexture(Width, Height, 0, RenderTextureFormat.ARGB32);
             _tex = new Texture2D(Width, Height, TextureFormat.RGB24, false);
+            _smallTex = new Texture2D(Width, Height, TextureFormat.RGB24, false);
 
             uint totalSize = (uint)(HeaderBytes + FrameBytes);
             _hMap = CreateFileMappingW(new IntPtr(-1), IntPtr.Zero, 0x04, 0, totalSize, "CupheadRL_FrameMem");
             if (_hMap != IntPtr.Zero)
                 _pView = MapViewOfFile(_hMap, 0x0002, 0, 0, (UIntPtr)totalSize);
-
-            StartCoroutine(CaptureLoop());
         }
 
         private void Update()
         {
             MainThreadDispatcher.Flush();
+
+            if (PauseManager.state == PauseManager.State.Paused)
+            {
+                _frameRenderedEvent.Set();
+                return;
+            }
+
+            bool active;
+            lock (Plugin.StateLock)
+            {
+                active = Plugin.State.EpisodeActive || Level.Current != null;
+            }
+            if (!active)
+            {
+                _frameRenderedEvent.Set();
+                return;
+            }
+
+            Camera cam = Camera.main;
+            if (cam != null)
+            {
+                if (_postHook == null || _postHook.gameObject != cam.gameObject)
+                {
+                    _postHook = cam.gameObject.GetComponent<CameraPostRenderHook>() ?? cam.gameObject.AddComponent<CameraPostRenderHook>();
+                    _postHook.Owner = this;
+                }
+            }
+            else
+            {
+                _frameRenderedEvent.Set();
+            }
         }
 
-        private volatile bool _capturing = true;
-
-        private System.Collections.IEnumerator CaptureLoop()
+        internal void CaptureFromActiveCamera()
         {
-            while (_capturing)
+            if (!_capturing) return;
+            try
             {
-                yield return new WaitForEndOfFrame();
-                if (!_capturing) break;
-                if (PauseManager.state == PauseManager.State.Paused) continue;
-                lock (Plugin.StateLock)
+                int scrW = Screen.width;
+                int scrH = Screen.height;
+                if (scrW <= 0 || scrH <= 0)
                 {
-                    if (!Plugin.State.EpisodeActive && Level.Current == null) continue;
+                    _frameRenderedEvent.Set();
+                    return;
                 }
-                try
+
+                if (_tex.width != scrW || _tex.height != scrH)
                 {
-                    Camera cam = Camera.main;
-                    if (cam != null)
-                    {
-                        RenderTexture prevTarget = cam.targetTexture;
-                        cam.targetTexture = _rt;
-                        cam.Render();
-                        cam.targetTexture = prevTarget;
-
-                        RenderTexture prevActive = RenderTexture.active;
-                        RenderTexture.active = _rt;
-                        _tex.ReadPixels(new Rect(0, 0, Width, Height), 0, 0, false);
-                        _tex.Apply(false);
-                        RenderTexture.active = prevActive;
-
-                        byte[] raw = _tex.GetRawTextureData();
-                        IntPtr view = _pView;
-                        if (_capturing && raw != null && raw.Length == FrameBytes && view != IntPtr.Zero)
-                        {
-                            Marshal.Copy(raw, 0, new IntPtr(view.ToInt64() + HeaderBytes), FrameBytes);
-                            _frameCounter++;
-                            Marshal.WriteInt32(view, 0, _frameCounter);
-                        }
-                    }
+                    Destroy(_tex);
+                    _tex = new Texture2D(scrW, scrH, TextureFormat.RGB24, false);
                 }
-                catch { }
+                // OnPostRender срабатывает строго ПОСЛЕ рендера игры и ДО OnGUI() — плашки InGameOverlay в кадр не попадают
+                _tex.ReadPixels(new Rect(0, 0, scrW, scrH), 0, 0, false);
+                _tex.Apply(false, false);
+
+                Graphics.Blit(_tex, _rt);
+
+                RenderTexture prevActive = RenderTexture.active;
+                RenderTexture.active = _rt;
+                _smallTex.ReadPixels(new Rect(0, 0, Width, Height), 0, 0, false);
+                RenderTexture.active = prevActive;
+
+                byte[] raw = _smallTex.GetRawTextureData();
+                IntPtr view = _pView;
+                if (_capturing && raw != null && raw.Length == FrameBytes && view != IntPtr.Zero)
+                {
+                    Marshal.Copy(raw, 0, new IntPtr(view.ToInt64() + HeaderBytes), FrameBytes);
+                    _frameCounter++;
+                    Marshal.WriteInt32(view, 0, _frameCounter);
+                    _frameRenderedEvent.Set();
+                }
+            }
+            catch
+            {
+                _frameRenderedEvent.Set();
             }
         }
 
         private void OnDestroy()
         {
             _capturing = false;
+            if (_postHook != null) Destroy(_postHook);
             IntPtr view = _pView;
             _pView = IntPtr.Zero;
             if (view != IntPtr.Zero) UnmapViewOfFile(view);
@@ -386,6 +452,7 @@ namespace CupheadRLBridge
             if (hMap != IntPtr.Zero) CloseHandle(hMap);
             if (_rt != null) Destroy(_rt);
             if (_tex != null) Destroy(_tex);
+            if (_smallTex != null) Destroy(_smallTex);
         }
     }
 

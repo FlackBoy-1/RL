@@ -31,8 +31,10 @@ namespace CupheadRLBridge
         // Боевая телеметрия для наград и оверлея
         public float BossHpCurrent = 0f;
         public float BossHpMax = 1f;
+        public float PhaseHpPercent = 100f;
         public int BossPhase = 1;
         public int BossPhaseTotal = 1;
+        public bool CombatActive = false;
 
         // Накопленные за тик события (сбрасываются после отправки в Python)
         public float PendingBossDamage = 0f;
@@ -99,17 +101,20 @@ namespace CupheadRLBridge
             bool paused = (PauseManager.state == PauseManager.State.Paused);
             bool inLevel = (Level.Current != null);
 
+            bool combatActive = (Level.Current != null && Level.Current.IntroComplete && !Level.Current.Ending);
+
             lock (StateLock)
             {
                 State.IsPaused = paused;
                 State.IsInLevel = inLevel;
+                State.CombatActive = combatActive;
 
                 if (State.Mode == BridgeMode.TRAIN && !paused)
                 {
                     float desiredScale = State.SpeedLocked1x ? 1.0f : State.TargetTimeScale;
                     if (Math.Abs(Time.timeScale - desiredScale) > 0.01f)
                         Time.timeScale = desiredScale;
-                    if (State.EpisodeActive)
+                    if (State.EpisodeActive && Level.Current == null)
                         State.EpisodeTimer += Time.unscaledDeltaTime * Time.timeScale;
                 }
                 else if (State.Mode == BridgeMode.EVAL)

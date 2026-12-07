@@ -17,11 +17,11 @@ import torch.nn.functional as F
 
 
 class CoordConv2d(nn.Module):
-    """Добавляет 2 нормализованных канала координат (X, Y в [-1, 1]) к входному тензору."""
+    """Добавляет 4 координатных канала (X, Y, X^2, Y^2) -> 12+4=16 каналов (кратно 16 для Tensor Cores)."""
 
     def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 3, stride: int = 1, padding: int = 1):
         super().__init__()
-        self.conv = nn.Conv2d(in_channels + 2, out_channels, kernel_size=kernel_size, stride=stride, padding=padding)
+        self.conv = nn.Conv2d(in_channels + 4, out_channels, kernel_size=kernel_size, stride=stride, padding=padding)
         self.register_buffer("_grid_cache", torch.empty(0), persistent=False)
 
     def _get_coords(self, b: int, h: int, w: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -35,14 +35,19 @@ class CoordConv2d(nn.Module):
             y_lin = torch.linspace(-1.0, 1.0, steps=h, device=device, dtype=dtype)
             x_lin = torch.linspace(-1.0, 1.0, steps=w, device=device, dtype=dtype)
             yy, xx = torch.meshgrid(y_lin, x_lin, indexing="ij")
-            grid = torch.stack([xx, yy], dim=0).unsqueeze(0)  # (1, 2, H, W)
+            grid = torch.stack([xx, yy, xx * xx, yy * yy], dim=0).unsqueeze(0)  # (1, 4, H, W)
+            if device.type == "cuda":
+                grid = grid.contiguous(memory_format=torch.channels_last)
             self._grid_cache = grid
         return self._grid_cache.expand(b, -1, -1, -1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, _, h, w = x.shape
         coords = self._get_coords(b, h, w, x.device, x.dtype)
-        return self.conv(torch.cat([x, coords], dim=1))
+        cat_x = torch.cat([x, coords], dim=1)
+        if cat_x.is_cuda:
+            cat_x = cat_x.contiguous(memory_format=torch.channels_last)
+        return self.conv(cat_x)
 
 
 class ImpalaResBlock(nn.Module):
@@ -81,34 +86,54 @@ class ImpalaConvSequence(nn.Module):
         x = self.res2(x)
         return x
 class SpatialAttention(nn.Module):
-    """Пространственное Softmax-внимание: выделяет снаряды/персонажа без вырождения в константу."""
+    """Spatial Softmax (Berkeley RAIL) + Impoola Global Pooling: извлекает координаты (X, Y) и семантику объектов."""
 
-    def __init__(self, channels: int, temperature: float = 0.75):
+    def __init__(self, channels: int, num_keypoints: int = 64, temperature: float = 0.35):
         super().__init__()
+        self.num_keypoints = int(num_keypoints)
         self.temperature = float(temperature)
-        self.attn_conv = nn.Sequential(
-            nn.Conv2d(channels, max(16, channels // 4), kernel_size=1),
-            nn.GroupNorm(4, max(16, channels // 4)),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(max(16, channels // 4), 1, kernel_size=3, padding=1),
-        )
+        self.kp_conv = nn.Conv2d(channels, self.num_keypoints, kernel_size=1)
+        self.coord_norm = nn.LayerNorm(self.num_keypoints * 2)
+        self.pool_norm = nn.LayerNorm(channels * 2)
+        self.register_buffer("_coord_x", torch.empty(0), persistent=False)
+        self.register_buffer("_coord_y", torch.empty(0), persistent=False)
+
+    def _get_coord_grids(self, h: int, w: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._coord_x.numel() == 0 or self._coord_x.shape[-2] != h or self._coord_x.shape[-1] != w or self._coord_x.device != device:
+            pos_y = torch.linspace(-1.0, 1.0, steps=h, device=device, dtype=torch.float32)
+            pos_x = torch.linspace(-1.0, 1.0, steps=w, device=device, dtype=torch.float32)
+            yy, xx = torch.meshgrid(pos_y, pos_x, indexing="ij")
+            self._coord_x = xx.reshape(1, 1, h, w)
+            self._coord_y = yy.reshape(1, 1, h, w)
+        return self._coord_x, self._coord_y
 
     def forward(self, feat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         b, _, h, w = feat.shape
-        logits = self.attn_conv(feat).float() / self.temperature
-        # Пространственный Softmax по всем 9x16 ячейкам: сумма внимания = 1.0 (не может выродиться в плоскую карту)
-        probs = torch.softmax(logits.view(b, 1, h * w), dim=-1).view(b, 1, h, w)
-        # Нормируем для визуализации и модуляции так, чтобы равномерное внимание = 1/N -> ~0.35, пики -> 1.0
-        attn_map = torch.tanh(probs * (h * w * 0.4)).to(dtype=feat.dtype)
-        # Остаточная модуляция сохраняет 70% общего контекста сцены и усиливает ключевые зоны до 1.15x
-        weighted = feat * (0.70 + 0.45 * attn_map)
-        return weighted, attn_map
+        kp_logits = self.kp_conv(feat).float() / self.temperature
+        probs = torch.softmax(kp_logits.view(b, self.num_keypoints, h * w), dim=-1).view(b, self.num_keypoints, h, w)
+
+        grid_x, grid_y = self._get_coord_grids(h, w, feat.device)
+        exp_x = (probs * grid_x).sum(dim=(-2, -1))  # (B, K) в [-1, 1]
+        exp_y = (probs * grid_y).sum(dim=(-2, -1))  # (B, K) в [-1, 1]
+        coords = torch.cat([exp_x, exp_y], dim=-1)  # (B, 2*K = 128)
+
+        # Раздельная нормализация координат (128) и пулинга (256), чтобы амплитуда MaxPool не глушила координаты (X, Y)
+        feat_f = feat.float()
+        g_max = F.adaptive_max_pool2d(feat_f, 1).flatten(1)
+        g_avg = F.adaptive_avg_pool2d(feat_f, 1).flatten(1)
+
+        coords_n = self.coord_norm(coords)
+        pool_n = self.pool_norm(torch.cat([g_max, g_avg], dim=-1))
+
+        z = torch.cat([coords_n, pool_n], dim=-1).to(dtype=feat.dtype)  # (B, 384)
+        attn_map = probs.max(dim=1, keepdim=True).values.to(dtype=feat.dtype)
+        return z, attn_map
 
 
 class InverseDynamicsHead(nn.Module):
-    """Предсказание факторизованного действия по паре визуальных эмбеддингов (z_t, z_{t+1})."""
+    """Предсказание наблюдаемых осей действия [Horizontal(3), Jump(2)] по переходу (z_t, z_{t+1})."""
 
-    def __init__(self, embed_dim: int = 512, action_dims: tuple[int, ...] = (3, 3, 2, 4)):
+    def __init__(self, embed_dim: int = 384, action_dims: tuple[int, ...] = (3, 2)):
         super().__init__()
         self.trunk = nn.Sequential(
             nn.Linear(embed_dim * 2, 256),
@@ -118,40 +143,32 @@ class InverseDynamicsHead(nn.Module):
         self.heads = nn.ModuleList([nn.Linear(256, dim) for dim in action_dims])
 
     def forward(self, z_t: torch.Tensor, z_next: torch.Tensor) -> list[torch.Tensor]:
-        h = self.trunk(torch.cat([z_t, z_next], dim=-1))
+        h = self.trunk(torch.cat([z_t, z_next - z_t], dim=-1))
         return [head(h) for head in self.heads]
 
 
 class VisionCore(nn.Module):
-    """Полный энкодер восприятия: (Frames + HUD) -> визуальный z_t (512) + память GRU (256)."""
+    """Полный энкодер восприятия: (Frames + HUD) -> визуальный z_t (384) + память GRU (256)."""
 
     def __init__(
         self,
         in_channels: int = 12,
         hud_dim: int = 3,
-        embed_dim: int = 512,
+        embed_dim: int = 384,
         gru_hidden_dim: int = 256,
-        action_dims: tuple[int, ...] = (3, 3, 2, 4),
+        action_dims: tuple[int, ...] = (3, 2),
     ):
         super().__init__()
         self.embed_dim = embed_dim
         self.gru_hidden_dim = gru_hidden_dim
 
-        # Вход (B, 12, 144, 256) -> 4 даунсэмплинга -> (B, 128, 9, 16)
-        self.seq1 = ImpalaConvSequence(in_channels, 32, use_coord=True)   # -> (B, 32, 72, 128)
+        # Вход (B, 12, 144, 256) -> 3 даунсэмплинга -> (B, 128, 18, 32) для сохранения мелких снарядов 4x4 px
+        self.seq1 = ImpalaConvSequence(in_channels, 32, use_coord=False)  # -> (B, 32, 72, 128)
         self.seq2 = ImpalaConvSequence(32, 64, use_coord=False)           # -> (B, 64, 36, 64)
         self.seq3 = ImpalaConvSequence(64, 128, use_coord=False)          # -> (B, 128, 18, 32)
-        self.seq4 = ImpalaConvSequence(128, 128, use_coord=False)         # -> (B, 128, 9, 16)
 
-        self.spatial_attn = SpatialAttention(128)
-
-        flat_dim = 128 * 9 * 16  # 18432
-        self.fc_embed = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(flat_dim, embed_dim),
-            nn.LayerNorm(embed_dim),
-            nn.ReLU(inplace=True),
-        )
+        self.spatial_attn = SpatialAttention(128, num_keypoints=64)
+        self.z_norm = nn.LayerNorm(embed_dim)
 
         # Нормализация мультимодального вектора перед GRU (критично для FP16)
         self.pre_gru_norm = nn.LayerNorm(embed_dim + hud_dim)
@@ -185,19 +202,28 @@ class VisionCore(nn.Module):
 
     def encode_frames(self, frames: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        Кодирует батч картинок (N, 12, 144, 256) uint8 или float -> (z_t [N, 512], attn_map [N, 1, 9, 16]).
+        Кодирует батч картинок (N, 12, 144, 256) в представление [I_t, dI_1, dI_2, dI_3] -> (z_t [N, 384], attn_map [N, 1, 18, 32]).
         """
         if frames.dtype == torch.uint8:
-            x = frames.float().div_(255.0)
+            x_raw = frames.float().div_(255.0)
         else:
-            x = frames
+            x_raw = frames
+
+        # Стек имеет порядок [t-3, t-2, t-1, t]. Выделяем текущий кадр I_t и 3 разности движения (центрированные в 0.5)
+        f0, f1, f2, f3 = x_raw[:, 0:3], x_raw[:, 3:6], x_raw[:, 6:9], x_raw[:, 9:12]
+        d1 = (f3 - f2).mul_(0.5).add_(0.5)
+        d2 = (f2 - f1).mul_(0.5).add_(0.5)
+        d3 = (f1 - f0).mul_(0.5).add_(0.5)
+        x = torch.cat([f3, d1, d2, d3], dim=1)
+
+        if x.is_cuda:
+            x = x.contiguous(memory_format=torch.channels_last)
         x = self.seq1(x)
         x = self.seq2(x)
         x = self.seq3(x)
-        x = self.seq4(x)
         x = F.relu(x, inplace=True)
-        x, attn_map = self.spatial_attn(x)
-        z = self.fc_embed(x)
+        z_raw, attn_map = self.spatial_attn(x)
+        z = self.z_norm(z_raw)
         return z, attn_map
 
     def forward(
@@ -205,19 +231,34 @@ class VisionCore(nn.Module):
         frames: torch.Tensor,
         hud: torch.Tensor,
         hidden: Optional[torch.Tensor] = None,
+        burn_in: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Универсальный проход:
         - Одиночный шаг Actor: frames (B, 12, 144, 256), hud (B, 3) -> features (B, 256)
-        - Последовательность Learner: frames (B, T, 12, 144, 256), hud (B, T, 3) -> features (B, T, 256)
-        Возвращает: (gru_features, next_hidden, z_embed, attn_map)
+        - Последовательность Learner: frames (B, T, 12, 144, 256), hud (B, T, 3) -> features (B, T, 256).
+          Если burn_in > 0 и включён grad, первые burn_in кадров кодируются без градиентов для экономии ~1.6 ГБ VRAM.
         """
         is_seq = frames.ndim == 5
         if is_seq:
             b, t, c, h, w = frames.shape
-            z_flat, attn_flat = self.encode_frames(frames.reshape(b * t, c, h, w))
-            z = z_flat.reshape(b, t, self.embed_dim)
-            attn_map = attn_flat.reshape(b, t, 1, attn_flat.shape[-2], attn_flat.shape[-1])
+            bi = max(0, min(int(burn_in), t - 1))
+            if bi > 0 and torch.is_grad_enabled():
+                with torch.no_grad():
+                    z_bi, attn_bi = self.encode_frames(frames[:, :bi].reshape(b * bi, c, h, w))
+                z_tr, attn_tr = self.encode_frames(frames[:, bi:].reshape(b * (t - bi), c, h, w))
+                z = torch.cat([z_bi.reshape(b, bi, self.embed_dim), z_tr.reshape(b, t - bi, self.embed_dim)], dim=1)
+                attn_map = torch.cat(
+                    [
+                        attn_bi.reshape(b, bi, 1, attn_bi.shape[-2], attn_bi.shape[-1]),
+                        attn_tr.reshape(b, t - bi, 1, attn_tr.shape[-2], attn_tr.shape[-1]),
+                    ],
+                    dim=1,
+                )
+            else:
+                z_flat, attn_flat = self.encode_frames(frames.reshape(b * t, c, h, w))
+                z = z_flat.reshape(b, t, self.embed_dim)
+                attn_map = attn_flat.reshape(b, t, 1, attn_flat.shape[-2], attn_flat.shape[-1])
             fused = self.pre_gru_norm(torch.cat([z, hud], dim=-1))
         else:
             b = frames.shape[0]
@@ -227,10 +268,8 @@ class VisionCore(nn.Module):
         if hidden is None:
             hidden = self.init_hidden(b, device=fused.device, dtype=fused.dtype)
 
-        # Запускаем GRU в FP32 при активном autocast для абсолютной численной точности
-        self.gru.flatten_parameters()
-        with torch.amp.autocast("cuda", enabled=False):
-            gru_out, next_hidden = self.gru(fused.float(), hidden.float())
+        # В BF16 диапазон чисел равен FP32 (риска NaN нет), поэтому GRU работает нативно на Tensor Cores
+        gru_out, next_hidden = self.gru(fused, hidden.to(dtype=fused.dtype))
 
         if not is_seq:
             gru_out = gru_out.squeeze(1)  # (B, 256)
@@ -272,8 +311,8 @@ if __name__ == "__main__":
 
     assert feat.shape == (1, 256) and not torch.isnan(feat).any()
     assert h1.shape == (1, 1, 256)
-    assert z.shape == (1, 512)
-    assert attn.shape == (1, 1, 9, 16)
+    assert z.shape == (1, 384)
+    assert attn.shape == (1, 1, 18, 32)
 
     # 2. Проверка последовательности Learner (B=4, T=8) + Inverse Dynamics
     frames_seq = torch.randint(0, 256, (4, 8, 12, 144, 256), dtype=torch.uint8, device=device)
@@ -283,7 +322,7 @@ if __name__ == "__main__":
         inv_logits = model.inverse_dynamics(z_seq[:, 0], z_seq[:, 1])
 
     assert feat_seq.shape == (4, 8, 256) and not torch.isnan(feat_seq).any()
-    assert len(inv_logits) == 4 and [l.shape[1] for l in inv_logits] == [3, 3, 2, 4]
+    assert len(inv_logits) == 2 and [l.shape[1] for l in inv_logits] == [3, 2]
 
     print(f"Инференс 1 шага (FP16 на {device}): {avg_ms:.2f} мс | Выход GRU: {tuple(feat.shape)} | Attn: {tuple(attn.shape)}")
     print("SMOKE-ТЕСТ ПРОЙДЕН УСПЕШНО!")

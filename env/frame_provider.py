@@ -47,7 +47,8 @@ class FrameProvider:
         self._mm: Optional[mmap.mmap] = None
         self._camera = None
         self._last_frame_id: int = -1
-        self._stack: deque[np.ndarray] = deque(maxlen=self.stack_size)
+        self._stack_chw = np.zeros((self.stack_size * self.CHANNELS, self.HEIGHT, self.WIDTH), dtype=np.uint8)
+        self._stack_initialized = False
 
         if self.mode == "train":
             self._init_shared_memory()
@@ -71,14 +72,16 @@ class FrameProvider:
 
         deadline = time.perf_counter() + timeout
         while True:
-            frame_id = struct.unpack("<i", self._mm[:4])[0]
+            frame_id = struct.unpack_from("<i", self._mm, 0)[0]
             if not wait_new or frame_id != self._last_frame_id or time.perf_counter() >= deadline:
                 raw = np.frombuffer(
-                    self._mm[self.HEADER_BYTES : self.HEADER_BYTES + self.FRAME_BYTES],
+                    self._mm,
                     dtype=np.uint8,
+                    count=self.FRAME_BYTES,
+                    offset=self.HEADER_BYTES,
                 ).reshape((self.HEIGHT, self.WIDTH, self.CHANNELS))
-                frame = np.ascontiguousarray(np.flipud(raw))
-                frame_id_after = struct.unpack("<i", self._mm[:4])[0]
+                frame = np.ascontiguousarray(raw[::-1])
+                frame_id_after = struct.unpack_from("<i", self._mm, 0)[0]
                 if frame_id_after == frame_id or time.perf_counter() >= deadline:
                     self._last_frame_id = frame_id_after
                     return frame
@@ -93,6 +96,7 @@ class FrameProvider:
         if frame.shape[1] != self.WIDTH or frame.shape[0] != self.HEIGHT:
             frame = cv2.resize(frame, (self.WIDTH, self.HEIGHT), interpolation=cv2.INTER_AREA)
         return np.ascontiguousarray(frame, dtype=np.uint8)
+
     def capture_single_frame(self, wait_new: bool = True) -> np.ndarray:
         """Захват одного свежего кадра формы (144, 256, 3) uint8 RGB."""
         if self.mode == "train":
@@ -103,26 +107,28 @@ class FrameProvider:
         """Сброс стека кадров при старте эпизода (заполняет стек 4 копиями первого кадра)."""
         self._last_frame_id = -1
         first = self.capture_single_frame(wait_new=False)
-        self._stack.clear()
-        for _ in range(self.stack_size):
-            self._stack.append(first)
-        return self.get_stacked_obs()
+        first_chw = np.transpose(first, (2, 0, 1))
+        for i in range(self.stack_size):
+            self._stack_chw[i * self.CHANNELS : (i + 1) * self.CHANNELS] = first_chw
+        self._stack_initialized = True
+        return self._stack_chw.copy()
 
     def step(self, wait_new: bool = True) -> tuple[np.ndarray, np.ndarray]:
         """Добавляет новый кадр в скользящее окно. Возвращает (stack_chw, latest_rgb)."""
         frame = self.capture_single_frame(wait_new=wait_new)
-        if len(self._stack) == 0:
-            for _ in range(self.stack_size):
-                self._stack.append(frame)
+        frame_chw = np.transpose(frame, (2, 0, 1))
+        if not self._stack_initialized:
+            for i in range(self.stack_size):
+                self._stack_chw[i * self.CHANNELS : (i + 1) * self.CHANNELS] = frame_chw
+            self._stack_initialized = True
         else:
-            self._stack.append(frame)
-        return self.get_stacked_obs(), frame
+            self._stack_chw[: -self.CHANNELS] = self._stack_chw[self.CHANNELS :]
+            self._stack_chw[-self.CHANNELS :] = frame_chw
+        return self._stack_chw.copy(), frame
 
     def get_stacked_obs(self) -> np.ndarray:
         """Возвращает стек кадров в формате PyTorch CHW: (stack_size * 3, 144, 256) uint8."""
-        # Каждый кадр (H, W, 3) -> (3, H, W), затем конкатенация по каналам -> (12, 144, 256)
-        chw_list = [np.transpose(f, (2, 0, 1)) for f in self._stack]
-        return np.concatenate(chw_list, axis=0)
+        return self._stack_chw.copy()
 
     def close(self) -> None:
         if self._mm is not None:

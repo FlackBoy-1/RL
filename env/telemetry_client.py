@@ -36,7 +36,9 @@ class TelemetryClient:
     async def connect(self) -> bool:
         """Подключение к BridgeServer с отправкой handshake."""
         try:
-            self.reader, self.writer = await asyncio.open_connection(self.host, self.port)
+            self.reader, self.writer = await asyncio.wait_for(
+                asyncio.open_connection(self.host, self.port), timeout=2.0
+            )
             await self._send_raw({"type": "init", "version": 1})
             return True
         except Exception as e:
@@ -120,7 +122,11 @@ class TelemetryClient:
         """Запрос актуальной телеметрии после физического тика игры."""
         if not await self.send_message({"type": "query"}):
             return None
-        return await self.read_message()
+        for _ in range(3):
+            msg = await self.read_message(timeout=1.5)
+            if msg is None or msg.get("type") == "telemetry":
+                return msg
+        return None
 
     async def reset(self, attempt: int = -1) -> bool:
         """Сброс эпизода."""
@@ -146,7 +152,7 @@ class TelemetryClient:
             try:
                 if not self.writer.is_closing():
                     self.writer.close()
-                await self.writer.wait_closed()
+                await asyncio.wait_for(self.writer.wait_closed(), timeout=1.0)
             except Exception:
                 pass
         self.writer = None

@@ -70,6 +70,8 @@ class HardwareGuard:
 
         self._time_scale: float = float(self.ts_cfg.get("max_multiplier", 4.0))
         self._paused: bool = False
+        self._ema_latency_ms: float = 0.0
+        self._high_lat_streak: int = 0
 
     def _load_config(self) -> None:
         raw: Dict[str, Any] = {}
@@ -87,7 +89,7 @@ class HardwareGuard:
         self.ts_cfg: Dict[str, Any] = hw.get("time_scale_control", {})
         self.min_multiplier: float = float(self.ts_cfg.get("min_multiplier", 1.0))
         self.max_multiplier: float = float(self.ts_cfg.get("max_multiplier", 8.0))
-        self.max_step_latency_ms: float = float(self.ts_cfg.get("max_step_latency_ms", 5.0))
+        self.max_step_latency_ms: float = max(38.0, float(self.ts_cfg.get("max_step_latency_ms", 38.0)))
         self.step_increase: float = float(self.ts_cfg.get("step_increase", 0.25))
         self.step_decrease: float = float(self.ts_cfg.get("step_decrease", 0.5))
 
@@ -161,9 +163,9 @@ class HardwareGuard:
         except Exception:
             return None
 
-    def _cleanup_memory(self) -> None:
+    def _cleanup_memory(self, clear_cuda: bool = False) -> None:
         gc.collect()
-        if torch is not None and torch.cuda.is_available():
+        if clear_cuda and torch is not None and torch.cuda.is_available():
             try:
                 torch.cuda.empty_cache()
             except Exception:
@@ -189,7 +191,7 @@ class HardwareGuard:
             if free_ram_mb < self.ram_red_mb:
                 ram_level = "red"
                 batch_scale = 0.25
-                self._cleanup_memory()
+                self._cleanup_memory(clear_cuda=True)
                 gc_triggered = True
                 emergency_ckpt = True
                 self._paused = True
@@ -197,13 +199,11 @@ class HardwareGuard:
             elif free_ram_mb < self.ram_orange_mb:
                 ram_level = "orange"
                 batch_scale = 0.5
-                self._cleanup_memory()
+                self._cleanup_memory(clear_cuda=False)
                 gc_triggered = True
                 reasons.append(f"RAM ORANGE ({free_ram_mb} MB < {self.ram_orange_mb} MB)")
             elif free_ram_mb < self.ram_yellow_mb:
                 ram_level = "yellow"
-                self._cleanup_memory()
-                gc_triggered = True
                 reasons.append(f"RAM YELLOW ({free_ram_mb} MB < {self.ram_yellow_mb} MB)")
 
         temp_emergency = (
@@ -224,11 +224,24 @@ class HardwareGuard:
         elif temp_high:
             self._time_scale = self.min_multiplier
             reasons.append(f"TEMP HIGH -> min time_scale (GPU={gpu_temp}°C)")
-        elif temp_warm or (step_latency_ms is not None and step_latency_ms > self.max_step_latency_ms):
-            self._time_scale = max(self.min_multiplier, self._time_scale - self.step_decrease)
-            reasons.append(f"THROTTLE -> -step (GPU={gpu_temp}°C, Lat={step_latency_ms}ms)")
         else:
-            if ram_level != "red":
+            if step_latency_ms is not None and step_latency_ms > 0.0:
+                if self._ema_latency_ms <= 0.0:
+                    self._ema_latency_ms = step_latency_ms
+                else:
+                    self._ema_latency_ms = 0.7 * self._ema_latency_ms + 0.3 * step_latency_ms
+
+            if self._ema_latency_ms > self.max_step_latency_ms:
+                self._high_lat_streak += 1
+            else:
+                self._high_lat_streak = 0
+
+            if temp_warm or self._high_lat_streak >= 2:
+                smooth_dec = min(self.step_decrease, 0.25)
+                self._time_scale = max(self.min_multiplier, self._time_scale - smooth_dec)
+                self._high_lat_streak = 0
+                reasons.append(f"THROTTLE -> -{smooth_dec}x (GPU={gpu_temp}°C, EMA_Lat={self._ema_latency_ms:.1f}ms)")
+            elif ram_level != "red" and (self._ema_latency_ms <= self.max_step_latency_ms * 0.80):
                 if self._paused:
                     self._paused = False
                     reasons.append("RESUME после остывания/очистки памяти")

@@ -54,6 +54,7 @@ class RewardCalculator:
         self._minion_streak: int = 0
         self._prev_hp: int = 3
         self._episode_reward: float = 0.0
+        self._death_penalized: bool = False
 
     def record_episode_result(self, won: bool) -> float:
         """Фиксирует исход боя в скользящем окне и возвращает текущий winrate (0..1)."""
@@ -107,7 +108,9 @@ class RewardCalculator:
                 elif step_hp == 2:
                     reward += self.pen_hp2
                 else:
-                    reward += self.pen_death
+                    if not self._death_penalized:
+                        reward += self.pen_death
+                        self._death_penalized = True
         self._prev_hp = max(0, cur_hp)
 
         # 6. Завершение эпизода (победа или смерть)
@@ -116,11 +119,15 @@ class RewardCalculator:
         if done:
             if won:
                 reward += self.win_bonus
-            elif cur_hp > 0:
+            elif not self._death_penalized:
                 # На случай мгновенной смерти (падение в пропасть и т.д.)
                 reward += self.pen_death
+                self._death_penalized = True
         else:
-            # 7. Постоянный шаговый компонент без переключения по winrate (защита PopArt)
+            # 7. Бонус за выживание после 4.5с (пережита первая атака) до 75с активного боя
+            cur_timer = float(telemetry.get("timer", telemetry.get("episode_timer", 0.0)))
+            if 4.5 <= cur_timer <= 75.0:
+                reward += self.survival_bonus
             reward += self.time_pen_value
 
         self._episode_reward += reward
