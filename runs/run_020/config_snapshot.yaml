@@ -1,0 +1,146 @@
+env:
+  render_mode: human
+  frame_skip: 2
+  screen_resolution:
+  - 256
+  - 144
+  stack_size: 4
+  coord_conv: true
+  target_step_hz: 20
+  max_episode_steps: 2800
+model:
+  encoder:
+    type: IMPALA-ResNet
+    blocks: 3
+    feature_dim: 512
+  attention:
+    enabled: true
+    type: spatial
+  gru:
+    enabled: true
+    hidden_size: 256
+    reset_on_reset: true
+  inverse_dynamics:
+    enabled: true
+    weight: 0.35
+rewards:
+  boss_damage_scale: 0.1
+  minion_damage_scale: 0.01
+  minion_decay: 0.85
+  phase_transition_bonus: 8.0
+  phase_transition_bonuses:
+    hp3: 8.0
+    hp2: 6.0
+    hp1: 4.0
+  parry_bonus: 2.0
+  win_bonus: 50.0
+  timeout_penalty: -20.0
+  survival_bonus: 0.0
+  anti_afk_max_penalty: -8.0
+  hp_penalties:
+    lost_3rd: -8.0
+    lost_2nd: -12.0
+    death: -30.0
+  time_penalty:
+    winrate_threshold: 0.5
+    penalty_per_step: 0.0
+training:
+  algorithm: Recurrent Multi-Discrete SAC
+  lr_encoder: 0.0003          # Архитектурный инвариант для IMPALA-ResNet; не поднимать выше 3e-4, чтобы не сорвать Inverse Dynamics
+  lr_actor: 3e-4
+  lr_critic: 3e-4
+  lr_alpha: 3e-3              # Плавная адаптация пофазной температуры энтропии (не форсировать, чтобы редкие фазы 2/3 дольше исследовались)
+  gamma: 0.99                 # Расширенный горизонт ~154 шага (7.7 сек боя на 20 Hz)
+  n_step: 5                   # Многошаговый возврат (0.25 с) для быстрого проброса штрафов и урона назад по времени
+  tau: 0.005                  # Стандартный коэффициент Polyak averaging
+  init_alpha: 0.045           # Стартовая температура
+  target_entropy_ratio: 0.35  # Финальная доля от max_entropy после 1000 апдейтов
+  min_alpha_phases:
+  - 0.022
+  - 0.032
+  - 0.042
+  q_actor_weight: 1.0         # Компенсация роста popart_sigma в actor_loss
+  kl_anchor_weight: 0.04      # Мягкий KL-якорь для освоенных фаз (защита от забывания)
+  kl_anchor_threshold: 0.80   # Порог винрейта фазы (80%) для фиксации якоря
+  lr_decay_start_upd: 12000   # Начало плавного снижения LR против раздувания норм весов
+  lr_decay_factor: 0.6        # Итоговый множитель LR после затухания
+  batch_size: 11              # Догружаем свободный запас RTX 3050 без потери 19.8 Hz на CPU Actor
+  seq_len: 36                 # Расширенное окно памяти GRU (1.8 сек боя = 10 burn-in + 26 train)
+  burn_in_steps: 10           # Прогрев скрытого состояния GRU (0.5 сек)
+  inverse_dynamics_weight: 0.35 # Вес вспомогательной задачи зрения
+  popart_beta: 1e-4           # Медленное сглаживание PopArt
+  grad_clip: 1.0              # Защита от взрыва градиентов в GRU
+  update_freq: 1
+  warmup_steps: 2000          # Прогрев с нуля (шагов)
+  resume_warmup_steps: 1500   # Минимальный добор свежих шагов в буфер при продолжении с чекпоинта
+actions:
+  ground_boss_head:
+    horizontal:
+    - None
+    - Left
+    - Right
+    vertical:
+    - None
+    - Up
+    - Down_Crouch
+    jump_parry:
+    - Released
+    - Held
+    special:
+    - None
+    - Dash
+    - Lock
+    - Super_EX
+    total_logits: 12
+  plane_head:
+    horizontal:
+    - None
+    - Left
+    - Right
+    vertical:
+    - None
+    - Up
+    - Down
+    special:
+    - None
+    - Shrink
+    - Super_EX
+    total_logits: 9
+  always_on_fire: true
+  sticky_actions:
+    enabled: true
+    horizontal_probability: 0.06
+    jump_deterministic: true
+buffer:
+  type: Prioritized Sequence Replay Buffer
+  max_size: 80000
+  elite_pocket_size: 4000
+  elite_min_steps: 100
+  sequence_length: 36
+  jpeg_quality: 85
+  burn_in_steps: 10
+checkpoints:
+  freeze_cnn_on_new_island: true
+  freeze_steps: 15000
+  save_best_winrate: true
+  save_best_damage: true
+hardware_guard:
+  mixed_precision: false
+  target_gpu_temp: 72
+  target_cpu_temp: 75
+  max_gpu_temp: 80
+  max_cpu_temp: 85
+  time_scale_control:
+    min_multiplier: 1.0
+    max_multiplier: 1.0
+    max_step_latency_ms: 23.0
+    step_increase: 0.25
+    step_decrease: 0.25
+  ram_thresholds:
+    yellow: 2500
+    orange: 1500
+    red: 800
+distillation:
+  enabled: true
+  kl_divergence_weight: 0.1
+  replay_per_expert: 50

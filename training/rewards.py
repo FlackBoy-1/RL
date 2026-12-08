@@ -35,16 +35,21 @@ class RewardCalculator:
         self.boss_dmg_scale: float = float(rw.get("boss_damage_scale", 0.05))
         self.minion_dmg_base: float = float(rw.get("minion_damage_scale", 0.012))
         self.minion_decay: float = float(rw.get("minion_decay", 0.85))
-        self.phase_bonus: float = float(rw.get("phase_transition_bonus", 5.0))
-        self.parry_bonus: float = float(rw.get("parry_bonus", 1.5))
-        self.win_bonus: float = float(rw.get("win_bonus", 20.0))
+        self.phase_bonus: float = float(rw.get("phase_transition_bonus", 8.0))
+        pt_bonuses = rw.get("phase_transition_bonuses", {})
+        self.phase_bonus_hp3: float = float(pt_bonuses.get("hp3", 10.0))
+        self.phase_bonus_hp2: float = float(pt_bonuses.get("hp2", 6.0))
+        self.phase_bonus_hp1: float = float(pt_bonuses.get("hp1", 3.0))
+        self.parry_bonus: float = float(rw.get("parry_bonus", 2.0))
+        self.win_bonus: float = float(rw.get("win_bonus", 50.0))
 
         hp_pen = rw.get("hp_penalties", {})
-        self.pen_hp3: float = float(hp_pen.get("lost_3rd", -3.0))
-        self.pen_hp2: float = float(hp_pen.get("lost_2nd", -5.0))
-        self.pen_death: float = float(hp_pen.get("death", -15.0))
+        self.pen_hp3: float = float(hp_pen.get("lost_3rd", -8.0))
+        self.pen_hp2: float = float(hp_pen.get("lost_2nd", -12.0))
+        self.pen_death: float = float(hp_pen.get("death", -30.0))
 
-        self.survival_bonus: float = float(rw.get("survival_bonus", 0.015))
+        self.survival_bonus: float = float(rw.get("survival_bonus", 0.0))
+        self.anti_afk_max_penalty: float = float(rw.get("anti_afk_max_penalty", -5.0))
         tp = rw.get("time_penalty", {})
         self.time_pen_threshold: float = float(tp.get("winrate_threshold", 0.50))
         self.time_pen_value: float = float(tp.get("penalty_per_step", -0.01))
@@ -55,6 +60,8 @@ class RewardCalculator:
         self._prev_hp: int = 3
         self._episode_reward: float = 0.0
         self._death_penalized: bool = False
+        self._last_damage_timer: float = 0.0
+        self._anti_afk_penalty_acc: float = 0.0
 
     def record_episode_result(self, won: bool) -> float:
         """Фиксирует исход боя в скользящем окне и возвращает текущий winrate (0..1)."""
@@ -73,6 +80,7 @@ class RewardCalculator:
     def compute(self, telemetry: Dict[str, Any]) -> float:
         """Вычисляет скалярную награду по телеметрии одного тика от BridgeServer."""
         reward = 0.0
+        cur_timer = float(telemetry.get("timer", telemetry.get("episode_timer", 0.0)))
 
         # 1. Урон по боссу (линейно от снятых HP)
         boss_dmg = float(telemetry.get("boss_damage", 0.0))
@@ -80,6 +88,7 @@ class RewardCalculator:
             reward += boss_dmg * self.boss_dmg_scale
             # Сбрасываем серию фарма миньонов, если агент снова бьёт босса
             self._minion_streak = 0
+            self._last_damage_timer = cur_timer
 
         # 2. Урон по миньонам с убывающей отдачей
         minion_dmg = float(telemetry.get("minion_damage", 0.0))
@@ -87,17 +96,9 @@ class RewardCalculator:
             decay_factor = self.minion_decay ** min(self._minion_streak, 20)
             reward += minion_dmg * self.minion_dmg_base * decay_factor
             self._minion_streak += 1
+            self._last_damage_timer = cur_timer
 
-        # 3. Веховый бонус перехода между фазами босса (+5.0)
-        if telemetry.get("phase_change", False):
-            reward += self.phase_bonus
-
-        # 4. Бонус за успешное парирование (+1.5)
-        parries = int(telemetry.get("parries", 0))
-        if parries > 0:
-            reward += parries * self.parry_bonus
-
-        # 5. Прогрессивный штраф за потерю HP
+        # 3. Прогрессивный штраф за потерю HP
         cur_hp = int(telemetry.get("hero_hp", self._prev_hp))
         dmg_taken = int(telemetry.get("damage_taken", 0))
         if dmg_taken > 0 or cur_hp < self._prev_hp:
@@ -113,6 +114,20 @@ class RewardCalculator:
                         self._death_penalized = True
         self._prev_hp = max(0, cur_hp)
 
+        # 4. Дифференцированный бонус за переход фазы от оставшегося HP (+10 / +6 / +3)
+        if telemetry.get("phase_change", False):
+            if self._prev_hp >= 3:
+                reward += self.phase_bonus_hp3
+            elif self._prev_hp == 2:
+                reward += self.phase_bonus_hp2
+            else:
+                reward += self.phase_bonus_hp1
+
+        # 5. Бонус за успешное парирование (+2.0)
+        parries = int(telemetry.get("parries", 0))
+        if parries > 0:
+            reward += parries * self.parry_bonus
+
         # 6. Завершение эпизода (победа или смерть)
         done = bool(telemetry.get("episode_done", False))
         won = bool(telemetry.get("episode_won", False))
@@ -124,8 +139,12 @@ class RewardCalculator:
                 reward += self.pen_death
                 self._death_penalized = True
         else:
-            # 7. Бонус за выживание после 4.5с (пережита первая атака) до 75с активного боя
-            cur_timer = float(telemetry.get("timer", telemetry.get("episode_timer", 0.0)))
+            # 7. Анти-АФК штраф с защитным потолком (-5.0 макс. за бой) для стабильности PopArt
+            if cur_timer >= 4.5 and (cur_timer - self._last_damage_timer) >= 20.0:
+                if self._anti_afk_penalty_acc > self.anti_afk_max_penalty:
+                    step_pen = max(-0.025, self.anti_afk_max_penalty - self._anti_afk_penalty_acc)
+                    reward += step_pen
+                    self._anti_afk_penalty_acc += step_pen
             if 4.5 <= cur_timer <= 75.0:
                 reward += self.survival_bonus
             reward += self.time_pen_value
@@ -152,7 +171,7 @@ if __name__ == "__main__":
         "parries": 1,
         "phase_change": True,
     })
-    expected = 20.0 * rc.boss_dmg_scale + rc.parry_bonus + rc.phase_bonus
+    expected = 20.0 * rc.boss_dmg_scale + rc.parry_bonus + rc.phase_bonus_hp3
     assert abs(r_combat - expected) < 1e-6, f"Ожидалось {expected}, получено {r_combat}"
 
     # 3. Прогрессивный штраф за потерю HP: 3 -> 2 (-3.0), 2 -> 1 (-5.0)

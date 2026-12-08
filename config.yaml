@@ -27,14 +27,20 @@ rewards:
   boss_damage_scale: 0.1
   minion_damage_scale: 0.01
   minion_decay: 0.85
-  phase_transition_bonus: 6.0
-  parry_bonus: 1.5
-  win_bonus: 35.0
-  survival_bonus: -0.002
+  phase_transition_bonus: 8.0
+  phase_transition_bonuses:
+    hp3: 8.0
+    hp2: 6.0
+    hp1: 4.0
+  parry_bonus: 2.0
+  win_bonus: 50.0
+  timeout_penalty: -20.0
+  survival_bonus: 0.0
+  anti_afk_max_penalty: -8.0
   hp_penalties:
-    lost_3rd: -4.0
-    lost_2nd: -6.0
-    death: -18.0
+    lost_3rd: -8.0
+    lost_2nd: -12.0
+    death: -30.0
   time_penalty:
     winrate_threshold: 0.5
     penalty_per_step: 0.0
@@ -43,17 +49,26 @@ training:
   lr_encoder: 0.0003          # Архитектурный инвариант для IMPALA-ResNet; не поднимать выше 3e-4, чтобы не сорвать Inverse Dynamics
   lr_actor: 3e-4
   lr_critic: 3e-4
-  lr_alpha: 4e-4              # Плавная адаптация пофазной температуры энтропии (не форсировать, чтобы редкие фазы 2/3 дольше исследовались)
-  gamma: 0.99                 # Горизонт ~100 шагов (5 сек боя на 20 Hz) — не снижать ниже 0.985
-  n_step: 5                   # Многошаговый возврат (0.25 с) для быстрого проброса штрафов -18.0 за смерть и урона назад по времени
+  lr_alpha: 3e-3              # Плавная адаптация пофазной температуры энтропии (не форсировать, чтобы редкие фазы 2/3 дольше исследовались)
+  gamma: 0.99                 # Расширенный горизонт ~154 шага (7.7 сек боя на 20 Hz)
+  n_step: 5                   # Многошаговый возврат (0.25 с) для быстрого проброса штрафов и урона назад по времени
   tau: 0.005                  # Стандартный коэффициент Polyak averaging
   init_alpha: 0.045           # Стартовая температура
-  target_entropy_ratio: 0.35  # Финальная доля от max_entropy после 1000 апдейтов (~0.85 нат)
-  batch_size: 11              # Сбалансировано под seq_len=36 (11*36=396 кадров/батч — те же ~0.95с и ~2.4 ГБ VRAM на RTX 3050)
-  seq_len: 36                 # Расширенное окно памяти GRU (1.8 сек боя = 10 burn-in + 26 train) для длинных анимаций атак боссов
+  target_entropy_ratio: 0.35  # Финальная доля от max_entropy после 1000 апдейтов
+  min_alpha_phases:
+  - 0.022
+  - 0.032
+  - 0.042
+  q_actor_weight: 1.0         # Компенсация роста popart_sigma в actor_loss
+  kl_anchor_weight: 0.04      # Мягкий KL-якорь для освоенных фаз (защита от забывания)
+  kl_anchor_threshold: 0.80   # Порог винрейта фазы (80%) для фиксации якоря
+  lr_decay_start_upd: 12000   # Начало плавного снижения LR против раздувания норм весов
+  lr_decay_factor: 0.6        # Итоговый множитель LR после затухания
+  batch_size: 11              # Догружаем свободный запас RTX 3050 без потери 19.8 Hz на CPU Actor
+  seq_len: 36                 # Расширенное окно памяти GRU (1.8 сек боя = 10 burn-in + 26 train)
   burn_in_steps: 10           # Прогрев скрытого состояния GRU (0.5 сек)
   inverse_dynamics_weight: 0.35 # Вес вспомогательной задачи зрения
-  popart_beta: 1e-4           # Медленное сглаживание PopArt (устраняет дрейф popart_mu вверх на длинных прогонах)
+  popart_beta: 1e-4           # Медленное сглаживание PopArt
   grad_clip: 1.0              # Защита от взрыва градиентов в GRU
   update_freq: 1
   warmup_steps: 2000          # Прогрев с нуля (шагов)
@@ -99,6 +114,8 @@ actions:
 buffer:
   type: Prioritized Sequence Replay Buffer
   max_size: 80000
+  elite_pocket_size: 4000
+  elite_min_steps: 100
   sequence_length: 36
   jpeg_quality: 85
   burn_in_steps: 10

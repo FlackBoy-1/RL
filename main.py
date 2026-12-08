@@ -68,10 +68,65 @@ class MetricsLogger:
                     alpha REAL,
                     gpu_temp REAL,
                     vram_used_mb INTEGER,
-                    is_warmup INTEGER
+                    is_warmup INTEGER,
+                    survival_sec REAL,
+                    entropy REAL DEFAULT 0.0,
+                    branch_id INTEGER DEFAULT 1
                 )
             """)
+            for col_sql in (
+                "ALTER TABLE episodes ADD COLUMN survival_sec REAL DEFAULT 0.0;",
+                "ALTER TABLE episodes ADD COLUMN entropy REAL DEFAULT 0.0;",
+                "ALTER TABLE episodes ADD COLUMN branch_id INTEGER DEFAULT 1;",
+            ):
+                try:
+                    self._conn.execute(col_sql)
+                except Exception:
+                    pass
             self._conn.commit()
+
+    def resolve_branch(self, ckpt_ep: Optional[int]) -> tuple[int, int, int]:
+        """Определяет branch_id и стартовые (episode, total_steps). При откате назад создаёт новую ветку без удаления старых данных."""
+        with self._lock:
+            max_b_row = self._conn.execute("SELECT MAX(COALESCE(branch_id, 1)) FROM episodes").fetchone()
+            cur_branch = int(max_b_row[0]) if (max_b_row and max_b_row[0] is not None) else 1
+
+            row = self._conn.execute(
+                "SELECT MAX(episode), MAX(total_steps) FROM episodes WHERE COALESCE(branch_id, 1) = ?",
+                (cur_branch,),
+            ).fetchone()
+            db_ep = int(row[0]) if (row and row[0] is not None) else 0
+            db_steps = int(row[1]) if (row and row[1] is not None) else 0
+
+            if ckpt_ep is not None and ckpt_ep > 0 and db_ep > ckpt_ep:
+                new_branch = cur_branch + 1
+                print(
+                    f"[Branch] Обнаружен откат с Ep #{db_ep} на чекпоинт Ep #{ckpt_ep} -> открыта новая ветка branch_id={new_branch} (история в БД сохранена)."
+                )
+                return new_branch, int(ckpt_ep), 0
+
+            return cur_branch, db_ep, db_steps
+
+    def load_phase_history(self, branch_id: int, maxlen: int = 30) -> dict[int, deque[int]]:
+        """Восстанавливает историю прохождения фаз из активной ветки БД при рестарте."""
+        hist: dict[int, deque[int]] = {1: deque(maxlen=maxlen), 2: deque(maxlen=maxlen), 3: deque(maxlen=maxlen)}
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT won, phase_reached FROM episodes WHERE mode = 'train' AND COALESCE(branch_id, 1) = ? ORDER BY id ASC",
+                    (int(branch_id),),
+                ).fetchall()
+            for won_v, ph_v in rows:
+                won_b = bool(won_v)
+                ph_r = max(1, min(3, int(ph_v or 1)))
+                hist[1].append(1 if (ph_r >= 2 or won_b) else 0)
+                if ph_r >= 2:
+                    hist[2].append(1 if (ph_r >= 3 or won_b) else 0)
+                if ph_r >= 3:
+                    hist[3].append(1 if won_b else 0)
+        except Exception:
+            pass
+        return hist
 
     def log_episode(self, row: dict[str, Any]) -> None:
         with self._lock:
@@ -81,8 +136,9 @@ class MetricsLogger:
                     ts, mode, boss, episode, total_steps, won, winrate,
                     boss_hp_left, phase_reached, reward, latency_p50_ms, latency_p95_ms,
                     steps_per_sec, ram_compressed_mb, ram_ratio, time_scale,
-                    critic_loss, actor_loss, inv_loss, alpha, gpu_temp, vram_used_mb, is_warmup
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    critic_loss, actor_loss, inv_loss, alpha, gpu_temp, vram_used_mb,
+                    is_warmup, survival_sec, entropy, branch_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     time.time(),
@@ -108,15 +164,24 @@ class MetricsLogger:
                     row["gpu_temp"],
                     row["vram_used_mb"],
                     int(row["is_warmup"]),
+                    float(row.get("survival_sec", 0.0)),
+                    float(row.get("entropy", 0.0)),
+                    int(row.get("branch_id", 1)),
                 ),
             )
             self._conn.commit()
 
-    def get_totals(self) -> tuple[int, int]:
+    def get_totals(self, branch_id: Optional[int] = None) -> tuple[int, int]:
         """Возвращает (последний номер попытки, общее число шагов) из metrics.db."""
         try:
             with self._lock:
-                row = self._conn.execute("SELECT MAX(episode), MAX(total_steps) FROM episodes").fetchone()
+                if branch_id is not None:
+                    row = self._conn.execute(
+                        "SELECT MAX(episode), MAX(total_steps) FROM episodes WHERE COALESCE(branch_id, 1) = ?",
+                        (int(branch_id),),
+                    ).fetchone()
+                else:
+                    row = self._conn.execute("SELECT MAX(episode), MAX(total_steps) FROM episodes").fetchone()
                 if row and row[0] is not None:
                     return int(row[0]), int(row[1] or 0)
         except Exception:
@@ -132,7 +197,7 @@ class MetricsLogger:
 
 
 class SmartCheckpointManager:
-    """Умное сохранение лучших моделей: best_damage.pt (до первых побед) и best_winrate.pt."""
+    """Раздельное сохранение лучших моделей: best_damage.pt, best_dps.pt, best_winrate.pt и best_ph1/2/3.pt."""
 
     def __init__(
         self,
@@ -145,24 +210,46 @@ class SmartCheckpointManager:
         self.save_best_damage = bool(save_best_damage)
         self.save_best_winrate = bool(save_best_winrate)
         self.best_damage_pct: float = 0.0
+        self.best_phase_reached: int = 1
+        self.best_dps_score: float = -1e9
         self.best_winrate: float = 0.0
+        self.best_phase_wr: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
 
-    def sync_from_db(self, db_path: str | Path, ckpt_meta: Optional[dict[str, Any]] = None) -> None:
-        """Восстанавливает рекорды урона и WinRate из metrics.db и метаданных чекпоинта при рестарте."""
+    def sync_from_db(self, db_path: str | Path, ckpt_meta: Optional[dict[str, Any]] = None, branch_id: int = 1) -> None:
+        """Восстанавливает все рекорды из активной ветки metrics.db и метаданных чекпоинта при рестарте."""
         if ckpt_meta:
             self.best_damage_pct = max(self.best_damage_pct, float(ckpt_meta.get("damage_dealt_pct", 0.0)))
+            self.best_phase_reached = max(self.best_phase_reached, int(ckpt_meta.get("phase_reached", 1)))
+            self.best_dps_score = max(self.best_dps_score, float(ckpt_meta.get("dps_score", -1e9)))
             self.best_winrate = max(self.best_winrate, float(ckpt_meta.get("winrate", 0.0)))
         p = Path(db_path)
         if not p.exists():
             return
         try:
             with sqlite3.connect(p) as conn:
-                r_dmg = conn.execute("SELECT MAX(100.0 - boss_hp_left) FROM episodes WHERE mode = 'train'").fetchone()
-                r_wr = conn.execute("SELECT MAX(winrate) FROM episodes WHERE mode = 'train' AND episode >= 10").fetchone()
-                if r_dmg and r_dmg[0] is not None:
-                    self.best_damage_pct = max(self.best_damage_pct, float(r_dmg[0]))
-                if r_wr and r_wr[0] is not None:
-                    self.best_winrate = max(self.best_winrate, float(r_wr[0]))
+                rows = conn.execute(
+                    "SELECT episode, won, winrate, boss_hp_left, phase_reached, survival_sec FROM episodes WHERE mode = 'train' AND COALESCE(branch_id, 1) = ? ORDER BY id ASC",
+                    (int(branch_id),),
+                ).fetchall()
+            ph_h: dict[int, deque[int]] = {1: deque(maxlen=30), 2: deque(maxlen=30), 3: deque(maxlen=30)}
+            for ep_v, won_v, wr_v, hp_l, ph_v, surv_v in rows:
+                won_b = bool(won_v)
+                ph_r = max(1, min(3, int(ph_v or 1)))
+                dmg = max(0.0, 100.0 - float(hp_l or 100.0))
+                self.best_damage_pct = max(self.best_damage_pct, dmg)
+                self.best_phase_reached = max(self.best_phase_reached, ph_r)
+                dps_sc = ph_r * 1000.0 + dmg * 10.0 - float(surv_v or 0.0) * 0.15
+                self.best_dps_score = max(self.best_dps_score, dps_sc)
+                if int(ep_v or 0) >= 15:
+                    self.best_winrate = max(self.best_winrate, float(wr_v or 0.0))
+                ph_h[1].append(1 if (ph_r >= 2 or won_b) else 0)
+                if ph_r >= 2:
+                    ph_h[2].append(1 if (ph_r >= 3 or won_b) else 0)
+                if ph_r >= 3:
+                    ph_h[3].append(1 if won_b else 0)
+                for p_id in (1, 2, 3):
+                    if len(ph_h[p_id]) >= 15:
+                        self.best_phase_wr[p_id] = max(self.best_phase_wr[p_id], sum(ph_h[p_id]) / len(ph_h[p_id]))
         except Exception as ex:
             print(f"[CheckpointMgr] Предупреждение чтения рекордов из БД: {ex}")
 
@@ -173,25 +260,56 @@ class SmartCheckpointManager:
         winrate: float,
         episode: int,
         total_steps: int,
+        phase_reached: int = 1,
+        hero_hp: int = 0,
+        survival_sec: float = 0.0,
+        branch_id: int = 1,
+        phase_clear_rates: Optional[dict[int, float]] = None,
+        phase_visit_counts: Optional[dict[int, int]] = None,
     ) -> list[str]:
         saved: list[str] = []
         damage_dealt_pct = max(0.0, 100.0 - boss_hp_left_pct)
+        dps_score = float(phase_reached) * 1000.0 + damage_dealt_pct * 10.0 + float(hero_hp) * 5.0 - float(survival_sec) * 0.15
         meta = {
             "episode": int(episode),
             "total_steps": int(total_steps),
             "winrate": float(winrate),
             "damage_dealt_pct": float(damage_dealt_pct),
+            "phase_reached": int(phase_reached),
+            "dps_score": float(dps_score),
+            "branch_id": int(branch_id),
         }
 
-        if self.save_best_damage and damage_dealt_pct > self.best_damage_pct + 0.5:
-            self.best_damage_pct = damage_dealt_pct
+        # 1. Максимальный прогресс (фаза + снятый урон)
+        is_new_progress = (phase_reached > self.best_phase_reached) or (
+            phase_reached == self.best_phase_reached and damage_dealt_pct > self.best_damage_pct + 0.5
+        )
+        if self.save_best_damage and is_new_progress:
+            self.best_phase_reached = max(self.best_phase_reached, int(phase_reached))
+            self.best_damage_pct = max(self.best_damage_pct, float(damage_dealt_pct))
             trainer.save_checkpoint(self.save_dir / "best_damage.pt", extra_meta=meta)
-            saved.append(f"best_damage.pt ({damage_dealt_pct:.1f}% урона)")
+            saved.append(f"best_damage.pt (Ph{phase_reached}, {damage_dealt_pct:.1f}%)")
 
-        if self.save_best_winrate and winrate > self.best_winrate and episode >= 10:
+        # 2. Лучший темп и чистота боя (DPS + остаток HP)
+        if self.save_best_damage and damage_dealt_pct >= 25.0 and dps_score > self.best_dps_score + 0.5:
+            self.best_dps_score = dps_score
+            trainer.save_checkpoint(self.save_dir / "best_dps.pt", extra_meta=meta)
+            saved.append(f"best_dps.pt (Ph{phase_reached}, {damage_dealt_pct:.1f}%, {survival_sec:.1f}s, HP:{hero_hp})")
+
+        # 3. Общий лучший WinRate (после 15 попыток)
+        if self.save_best_winrate and episode >= 15 and winrate > self.best_winrate:
             self.best_winrate = winrate
             trainer.save_checkpoint(self.save_dir / "best_winrate.pt", extra_meta=meta)
             saved.append(f"best_winrate.pt (WR {winrate * 100:.1f}%)")
+
+        # 4. Лучший пофазный WinRate (после >= 15 заходов на фазу)
+        if self.save_best_winrate and phase_clear_rates and phase_visit_counts:
+            for p_id in (1, 2, 3):
+                p_wr = float(phase_clear_rates.get(p_id, 0.0))
+                if int(phase_visit_counts.get(p_id, 0)) >= 15 and p_wr > self.best_phase_wr[p_id]:
+                    self.best_phase_wr[p_id] = p_wr
+                    trainer.save_checkpoint(self.save_dir / f"best_ph{p_id}.pt", extra_meta=meta)
+                    saved.append(f"best_ph{p_id}.pt ({p_wr * 100:.0f}%)")
 
         if episode > 0 and episode % 150 == 0:
             milestone_name = f"ep_{episode:04d}.pt"
@@ -238,9 +356,11 @@ class AsyncRLRunner:
         for p in self.env_actor.parameters():
             p.requires_grad = False
 
-        buf_cap = int(self.hot_cfg.get_nested("buffer", "max_size") or 180_000)
-        seq_len = int(self.hot_cfg.get_nested("buffer", "sequence_length") or self.hot_cfg.get_nested("training", "seq_len") or 20)
+        buf_cap = int(self.hot_cfg.get_nested("buffer", "max_size") or 65_000)
+        seq_len = int(self.hot_cfg.get_nested("buffer", "sequence_length") or self.hot_cfg.get_nested("training", "seq_len") or 36)
         jpeg_q = int(self.hot_cfg.get_nested("buffer", "jpeg_quality") or 85)
+        elite_pocket = int(self.hot_cfg.get_nested("buffer", "elite_pocket_size") or 4000)
+        elite_min_steps = int(self.hot_cfg.get_nested("buffer", "elite_min_steps") or 100)
 
         self.run_logger = RunLogger(base_dir="runs", config_path=config_path, resume=self._resumed_from_ckpt)
         if checkpoint:
@@ -253,7 +373,7 @@ class AsyncRLRunner:
                     self.run_logger.run_dir = target_run_dir
                     self.run_logger.checkpoints_dir = target_run_dir / "checkpoints"
                     self.run_logger.db_path = target_run_dir / "metrics.db"
-                    self.run_logger.log_path = target_run_dir / "train_events.jsonl"
+                    self.run_logger.audit_path = target_run_dir / "events_audit.jsonl"
                     try:
                         if old_run_dir.exists() and not any(old_run_dir.iterdir()):
                             old_run_dir.rmdir()
@@ -261,12 +381,27 @@ class AsyncRLRunner:
                         pass
         print(f"[RunLogger] Директория текущего прогона: {self.run_logger.run_dir}")
 
-        self.buffer = SequenceReplayBuffer(capacity=buf_cap, seq_len=seq_len, jpeg_quality=jpeg_q)
+        self.buffer = SequenceReplayBuffer(
+            capacity=buf_cap,
+            seq_len=seq_len,
+            jpeg_quality=jpeg_q,
+            elite_pocket_size=elite_pocket,
+            elite_min_steps=elite_min_steps,
+        )
+        self._explore_rng = np.random.default_rng()
         save_best_dmg = bool(self.hot_cfg.get_nested("checkpoints", "save_best_damage") if self.hot_cfg.get_nested("checkpoints", "save_best_damage") is not None else True)
         save_best_wr = bool(self.hot_cfg.get_nested("checkpoints", "save_best_winrate") if self.hot_cfg.get_nested("checkpoints", "save_best_winrate") is not None else True)
         self.ckpt_mgr = SmartCheckpointManager(self.run_logger.checkpoints_dir, save_best_damage=save_best_dmg, save_best_winrate=save_best_wr)
         self.metrics_db = MetricsLogger(self.run_logger.db_path)
-        self.ckpt_mgr.sync_from_db(self.metrics_db.db_path, self._ckpt_meta)
+        ckpt_ep_opt = int(self._ckpt_meta["episode"]) if (self._resumed_from_ckpt and "episode" in self._ckpt_meta) else None
+        self._branch_id, self._branch_start_ep, self._branch_start_steps = self.metrics_db.resolve_branch(ckpt_ep_opt)
+        self._phase_clear_hist = self.metrics_db.load_phase_history(self._branch_id, maxlen=30)
+        self.ckpt_mgr.sync_from_db(self.metrics_db.db_path, self._ckpt_meta, branch_id=self._branch_id)
+        if self._resumed_from_ckpt:
+            self.run_logger.log_event(
+                "run_resumed",
+                {"episode": int(self._branch_start_ep), "branch_id": int(self._branch_id), "checkpoint": str(checkpoint)},
+            )
 
         self.guard = HardwareGuard(
             config_path,
@@ -298,6 +433,32 @@ class AsyncRLRunner:
         # Буфер Shared Memory для тепловой карты внимания (1 байт active + 18*32 float32 = 2305 байт)
         self._attn_mm = mmap.mmap(-1, 1 + 18 * 32 * 4, "CupheadRL_AttnMem")
         self._attn_mm[0] = 0
+
+    def _get_phase_clear_rates(self) -> dict[int, float]:
+        return {
+            ph: (sum(self._phase_clear_hist[ph]) / len(self._phase_clear_hist[ph]))
+            if self._phase_clear_hist[ph]
+            else 0.0
+            for ph in (1, 2, 3)
+        }
+
+    def _get_phase_visit_counts(self) -> dict[int, int]:
+        return {ph: len(self._phase_clear_hist[ph]) for ph in (1, 2, 3)}
+
+    def _roll_phase_explore(self, phase_id: int, warmup_ready: bool) -> bool:
+        if not warmup_ready:
+            return False
+        ph = max(1, min(3, int(phase_id)))
+        visits = len(self._phase_clear_hist[ph])
+        # До набора 15 попыток на фазе не занижаем вероятность исследования по случайному выбросу
+        cr = self._get_phase_clear_rates()[ph] if visits >= 15 else 0.0
+        # Единая щадящая разведка 6.25% (каждый 16-й забег) по всем фазам, чтобы не ломать редкие выходы на Ph2/Ph3
+        base_prob = 0.0625
+        min_prob = 0.02
+        t = min(1.0, max(0.0, cr / 0.80))
+        prob = base_prob + (min_prob - base_prob) * t
+        return bool(self._explore_rng.random() < prob)
+
 
     def _open_training_window(self, duration_sec: float = 3.1, max_updates: int = 3) -> None:
         """Открывает ограниченное по времени и числу апдейтов окно обучения на время env.reset()."""
@@ -421,11 +582,11 @@ class AsyncRLRunner:
                 self._batch_scale = max(0.25, self._batch_scale * 0.5)
                 print("[Learner] Внимание: нехватка VRAM -> уменьшаю батч в 2 раза и чищу кэш CUDA.")
                 time.sleep(0.2)
-            except RuntimeError:
-                time.sleep(0.02)
-                continue
             except Exception as ex:
-                print(f"[Learner] Предупреждение шага обучения: {ex}")
+                now_err = time.monotonic()
+                if now_err - getattr(self, "_last_learner_err_t", 0.0) >= 30.0:
+                    self._last_learner_err_t = now_err
+                    print(f"[Learner] Предупреждение шага обучения ({type(ex).__name__}): {ex}")
                 time.sleep(0.05)
 
     def run_train(self, max_episodes: int = 5000) -> None:
@@ -442,9 +603,8 @@ class AsyncRLRunner:
         )
         learner_thread.start()
 
-        db_ep, db_steps = self.metrics_db.get_totals()
-        start_ep = max(db_ep, int(self._ckpt_meta.get("episode", 0)))
-        total_steps = max(db_steps, int(self._ckpt_meta.get("total_steps", 0)))
+        start_ep = max(self._branch_start_ep, int(self._ckpt_meta.get("episode", 0)))
+        total_steps = max(self._branch_start_steps, int(self._ckpt_meta.get("total_steps", 0)))
 
         recent_latencies: deque[float] = deque(maxlen=300)
         recent_gpu_ms: deque[float] = deque(maxlen=300)
@@ -543,7 +703,10 @@ class AsyncRLRunner:
                     self._sync_actor_weights_to_cpu(blocking=True)
 
                 self._current_level_mode = info.get("level_mode", "Level")
-                is_explore_boost = (ep % 12 == 0) and (len(self.buffer) >= warmup_steps)
+                cur_active_phase = 1
+                warmup_ready = len(self.buffer) >= warmup_steps
+                is_explore_boost = self._roll_phase_explore(cur_active_phase, warmup_ready)
+                explore_phases_in_ep: list[int] = [cur_active_phase] if is_explore_boost else []
                 hidden = self.env_encoder.init_hidden(1, self._actor_device)
                 done = False
                 ep_steps = 0
@@ -606,14 +769,16 @@ class AsyncRLRunner:
                         h_t = torch.from_numpy(obs["hud"]).unsqueeze(0)
                         feat, hidden, _, attn_t = self.env_encoder(f_t, h_t, hidden)
                         if is_explore_boost:
-                            logits_list = self.env_actor.forward_logits(feat, level_mode=self._current_level_mode)
+                            logits_list = self.env_actor(feat, level_mode=self._current_level_mode)
                             action = [
-                                int(torch.distributions.Categorical(logits=lg / 1.65).sample().item())
+                                int(torch.distributions.Categorical(logits=lg / 1.45).sample().item())
                                 for lg in logits_list
                             ]
                         else:
                             actions_t, _, _ = self.env_actor.sample(feat, level_mode=self._current_level_mode, deterministic=False)
                             action = actions_t.squeeze(0).tolist()
+                        if (not self._resumed_from_ckpt) and ep <= 2:
+                            action = [0, 0, 0, 0]
                         attn_map = attn_t.squeeze(0).squeeze(0).numpy() if (ep_steps % 2 == 0) else None
                     recent_gpu_ms.append((time.perf_counter() - t0_gpu) * 1000.0)
 
@@ -657,6 +822,11 @@ class AsyncRLRunner:
                             self._attn_mm[1:] = np.ascontiguousarray(attn_map, dtype=np.float32).tobytes()
                     else:
                         self._attn_mm[0] = 0
+                    if trunc and not term:
+                        timeout_pen = float(self.hot_cfg.get_nested("rewards", "timeout_penalty") or -20.0)
+                        reward += timeout_pen
+                        self.env.rewards._episode_reward += timeout_pen
+                        step_info["episode_reward"] = self.env.rewards.episode_reward
                     done = term or trunc
                     if done and last_applied_ts > 1.05 and not self.dry_run:
                         self.env.set_time_scale(1.0)
@@ -670,7 +840,12 @@ class AsyncRLRunner:
                     t0_cpu = time.perf_counter()
                     cur_rgb = np.transpose(obs["frames"][-3:], (1, 2, 0))
                     recorded_action = step_info.get("applied_action", action)
-                    cur_phase_id = int(tel_step.get("phase", 1))
+                    cur_phase_id = max(1, min(3, int(tel_step.get("phase", 1))))
+                    if cur_phase_id != cur_active_phase:
+                        cur_active_phase = cur_phase_id
+                        is_explore_boost = self._roll_phase_explore(cur_active_phase, len(self.buffer) >= warmup_steps)
+                        if is_explore_boost and cur_active_phase not in explore_phases_in_ep:
+                            explore_phases_in_ep.append(cur_active_phase)
                     self.buffer.add(
                         latest_rgb=cur_rgb,
                         hud=obs["hud"],
@@ -678,6 +853,7 @@ class AsyncRLRunner:
                         reward=reward,
                         done=done,
                         phase_id=cur_phase_id,
+                        truncated=bool(trunc and not term),
                     )
                     recent_cpu_ms.append((time.perf_counter() - t0_cpu) * 1000.0)
 
@@ -734,12 +910,36 @@ class AsyncRLRunner:
                     combat_hz = sps / max(1.0, actual_spd)
                 lm = self._last_learner_metrics
 
+                # Обновляем скользящий винрейт каждой достигнутой фазы
+                phase_reached = max(1, min(3, phase_reached))
+                self._phase_clear_hist[1].append(1 if (phase_reached >= 2 or won) else 0)
+                if phase_reached >= 2:
+                    self._phase_clear_hist[2].append(1 if (phase_reached >= 3 or won) else 0)
+                if phase_reached >= 3:
+                    self._phase_clear_hist[3].append(1 if won else 0)
+                phase_clear_rates = self._get_phase_clear_rates()
+                phase_visit_counts = self._get_phase_visit_counts()
+                self.trainer.update_phase_clear_rates(phase_clear_rates, visit_counts=phase_visit_counts)
+
                 last_ep = ep
                 last_wr = wr
+                hero_hp_end = int(tel_end.get("hero_hp", 0))
                 damage_pct = max(0.0, 100.0 - boss_left)
                 recent_damages.append(damage_pct)
                 recent_survivals.append(float(ingame_sec))
-                saved_notes = self.ckpt_mgr.update(self.trainer, boss_left, wr, ep, total_steps)
+                saved_notes = self.ckpt_mgr.update(
+                    self.trainer,
+                    boss_left,
+                    wr,
+                    ep,
+                    total_steps,
+                    phase_reached=phase_reached,
+                    hero_hp=hero_hp_end,
+                    survival_sec=float(ingame_sec),
+                    branch_id=self._branch_id,
+                    phase_clear_rates=phase_clear_rates,
+                    phase_visit_counts=phase_visit_counts,
+                )
                 audit_batch = self.buffer.sample(8) if len(self.buffer) >= 128 else None
                 self.run_logger.check_and_log_snapshot(
                     trainer=self.trainer,
@@ -750,6 +950,7 @@ class AsyncRLRunner:
                     last_metrics=lm,
                     sample_batch=audit_batch,
                     recent_survivals=recent_survivals,
+                    phase_clear_rates=phase_clear_rates,
                 )
                 self.metrics_db.log_episode({
                     "mode": "train",
@@ -774,6 +975,9 @@ class AsyncRLRunner:
                     "gpu_temp": hw.gpu_temp or 0.0,
                     "vram_used_mb": hw.used_vram_mb or 0,
                     "is_warmup": len(self.buffer) < warmup_steps,
+                    "survival_sec": float(ingame_sec),
+                    "entropy": lm.get("entropy", 0.0),
+                    "branch_id": self._branch_id,
                 })
 
                 updates_total = self.trainer.update_steps
@@ -789,8 +993,9 @@ class AsyncRLRunner:
                 status = "WIN!" if won else f"Ph{phase_reached}: {phase_hp_left:5.1f}% (All:{boss_left:4.1f}%)"
                 save_str = f" | SAVED: {', '.join(saved_notes)}" if saved_notes else ""
                 f8_tag = " [F8]" if actual_spd + 0.15 < last_applied_ts else ""
-                if is_explore_boost:
-                    f8_tag += " [EXPLORE]"
+                if explore_phases_in_ep:
+                    ph_str = ",".join(f"Ph{p}" for p in explore_phases_in_ep)
+                    f8_tag += f" [EXPLORE:{ph_str}]"
                 print(
                     f"Ep {ep:04d} | Steps: {total_steps:7d} (+{ep_steps:3d}, {ingame_sec:4.1f}s, {sps:4.1f}Hz / {combat_hz:4.1f}Hz-ig) | {status} | "
                     f"Rew: {ep_rew:6.2f} | [GPU:{gpu_p50:3.1f}ms | Unity:{uni_p50:4.1f}ms | CPU:{cpu_p50:3.1f}ms] | "
@@ -800,11 +1005,14 @@ class AsyncRLRunner:
                     a1 = lm.get("alpha_ph1", lm.get("alpha", 0.0))
                     a2 = lm.get("alpha_ph2", lm.get("alpha", 0.0))
                     a3 = lm.get("alpha_ph3", lm.get("alpha", 0.0))
+                    pcr = phase_clear_rates
                     print(
                         f"   [Diag] Буфер: {int(ram_st['size']):,} | Upd: {int(lm.get('update_steps', 0)):,} | "
                         f"Возраст: ~{int(lm.get('avg_age_steps', 0)):,} | Боевых: {lm.get('combat_share_pct', 0.0):.0f}% | "
-                        f"Alpha(Ph1/2/3): {a1:.3f}/{a2:.3f}/{a3:.3f} | MeanRew: {lm.get('batch_mean_rew', 0.0):+.3f}"
+                        f"Alpha(Ph1/2/3): {a1:.3f}/{a2:.3f}/{a3:.3f} | Clear(Ph1/2/3): {pcr[1]*100:.0f}%/{pcr[2]*100:.0f}%/{pcr[3]*100:.0f}% | "
+                        f"MeanRew: {lm.get('batch_mean_rew', 0.0):+.3f}"
                     )
+
         except KeyboardInterrupt:
             print("\n[Train] Остановка пользователем (Ctrl+C)...")
         finally:

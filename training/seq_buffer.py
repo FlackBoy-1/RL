@@ -7,6 +7,7 @@ training/seq_buffer.py — Сжатый кольцевой буфер после
 - Поддерживает запрет расширения (allow_growth=False) по команде RAM Guard и считает точный compression_ratio.
 """
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
@@ -17,22 +18,26 @@ import simplejpeg
 
 
 class SequenceReplayBuffer:
-    """Кольцевой буфер эпизодов со сжатием кадров JPEG на лету."""
+    """Кольцевой буфер эпизодов со сжатием кадров JPEG на лету и раздельными карманами эталонов по фазам."""
 
     RAW_FRAME_BYTES = 256 * 144 * 3  # 110 592 байт на 1 кадр
 
     def __init__(
         self,
-        capacity: int = 180_000,
-        seq_len: int = 24,
+        capacity: int = 65_000,
+        seq_len: int = 36,
         stack_size: int = 4,
         jpeg_quality: int = 85,
+        elite_pocket_size: int = 4000,
+        elite_min_steps: int = 100,
         seed: Optional[int] = None,
     ):
         self.capacity = int(capacity)
         self.seq_len = int(seq_len)
         self.stack_size = int(stack_size)
         self.jpeg_quality = int(jpeg_quality)
+        self.elite_pocket_size = int(elite_pocket_size)
+        self.elite_min_steps = int(elite_min_steps)
 
         self._rng = np.random.default_rng(seed)
         self._lock = threading.Lock()
@@ -46,6 +51,7 @@ class SequenceReplayBuffer:
         self._actions = np.zeros((self.capacity, 4), dtype=np.int64)
         self._rewards = np.zeros(self.capacity, dtype=np.float32)
         self._dones = np.zeros(self.capacity, dtype=np.bool_)
+        self._is_timeout_ep = np.zeros(self.capacity, dtype=np.bool_)
         self._episode_ids = np.full(self.capacity, -1, dtype=np.int64)
         self._phase_ids = np.ones(self.capacity, dtype=np.uint8)
 
@@ -56,6 +62,16 @@ class SequenceReplayBuffer:
         self._total_compressed_bytes: int = 0
         self.allow_growth: bool = True
         self._decode_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="JpegDecode")
+
+        # Независимые защищённые карманы эталонов для Фазы 2 и Фазы 3: элементы [ep_id, start_idx, uses_left]
+        self._elite_max_uses: int = 25
+        self._elite_bridge_steps: int = 130  # 6.5 сек при 20 Hz: мост от добивания прошлой фазы до старта новой
+        self._elite_pockets: dict[int, deque[list[int]]] = {
+            2: deque(maxlen=self.elite_pocket_size),
+            3: deque(maxlen=self.elite_pocket_size),
+        }
+        self._phase_dmg_ema: dict[int, float] = {2: 0.0, 3: 0.0}
+        self._cur_ep_indices: list[int] = []
 
     def _encode_jpeg(self, rgb_frame: np.ndarray) -> bytes:
         arr = np.ascontiguousarray(rgb_frame, dtype=np.uint8)
@@ -74,6 +90,7 @@ class SequenceReplayBuffer:
         reward: float,
         done: bool,
         phase_id: int = 1,
+        truncated: bool = False,
     ) -> None:
         """Добавляет один шаг среды в кольцевой буфер."""
         jpeg_data = self._encode_jpeg(latest_rgb)
@@ -91,7 +108,7 @@ class SequenceReplayBuffer:
                 idx = self._ptr
 
             old_len = int(self._jpeg_sizes[idx])
-            self._total_compressed_bytes += new_len - old_len
+            self._total_compressed_bytes = max(0, self._total_compressed_bytes + new_len - old_len)
 
             self._jpeg_frames[idx] = jpeg_data
             self._jpeg_sizes[idx] = new_len
@@ -99,18 +116,63 @@ class SequenceReplayBuffer:
             self._actions[idx] = act_arr
             self._rewards[idx] = float(reward)
             self._dones[idx] = bool(done)
+            self._is_timeout_ep[idx] = False
             self._episode_ids[idx] = self._current_episode_id
-            self._phase_ids[idx] = max(1, min(3, int(phase_id)))
+            safe_phase = max(1, min(3, int(phase_id) if phase_id is not None else 1))
+            self._phase_ids[idx] = safe_phase
 
-            if done:
-                self._current_episode_id += 1
+            self._cur_ep_indices.append(idx)
 
             self.total_added += 1
             if self.allow_growth or self._size <= self.seq_len + self.stack_size:
                 self._ptr = (self._ptr + 1) % self.capacity
                 self._size = min(self._size + 1, self.capacity)
             else:
-                self._ptr = (self._ptr + 1) % self._size
+                self._ptr = (self._ptr + 1) % max(1, self._size)
+
+            if done:
+                if truncated:
+                    for ep_idx in self._cur_ep_indices:
+                        self._is_timeout_ep[ep_idx] = True
+                else:
+                    self._register_episode_elites(self._current_episode_id, self._cur_ep_indices)
+                self._cur_ep_indices = []
+                self._current_episode_id += 1
+
+    def _register_episode_elites(self, ep_id: int, indices: list[int]) -> None:
+        """Отбирает качественные отрезки Фазы 2 и Фазы 3 вместе со 130-шаговым мостом перехода (6.5 с)."""
+        if len(indices) < self.seq_len + 2:
+            return
+        for target_ph in (2, 3):
+            ph_positions = [pos for pos, buf_idx in enumerate(indices) if int(self._phase_ids[buf_idx]) == target_ph]
+            if len(ph_positions) < self.seq_len:
+                continue
+
+            # Оцениваем длительность в фазе, потерю HP (по штрафам <= -6.0) и нанесённый урон (по положительным наградам)
+            ph_steps = len(ph_positions)
+            took_hit = any(float(self._rewards[indices[p]]) <= -6.0 for p in ph_positions)
+            ph_dmg_score = sum(max(0.0, float(self._rewards[indices[p]])) for p in ph_positions)
+
+            prev_ema = self._phase_dmg_ema[target_ph]
+            if prev_ema <= 0.0:
+                self._phase_dmg_ema[target_ph] = ph_dmg_score
+            else:
+                self._phase_dmg_ema[target_ph] = 0.90 * prev_ema + 0.10 * ph_dmg_score
+
+            is_clean_survival = (ph_steps >= self.elite_min_steps) and (not took_hit)
+            is_above_avg_dmg = (ph_dmg_score > 0.5) and (ph_dmg_score >= prev_ema)
+            if not (is_clean_survival or is_above_avg_dmg):
+                continue
+
+            # Захватываем 130 шагов (6.5 с) до входа в фазу, чтобы связать добивание прошлой фазы со стартом новой
+            first_p = max(0, ph_positions[0] - self._elite_bridge_steps)
+            last_p = ph_positions[-1]
+            step_stride = max(1, self.seq_len // 2)
+            for p in range(first_p, max(first_p + 1, last_p - self.seq_len + 2), step_stride):
+                if p + self.seq_len <= len(indices):
+                    cand_idx = indices[p]
+                    if self._is_valid_start(cand_idx):
+                        self._elite_pockets[target_ph].append([ep_id, cand_idx, self._elite_max_uses])
     def __len__(self) -> int:
         return self._size
 
@@ -179,9 +241,54 @@ class SequenceReplayBuffer:
             if self._size < self.seq_len + self.stack_size + 2:
                 raise RuntimeError(f"Недостаточно шагов в буфере для сэмплирования: {self._size}")
 
-            combat_by_phase: dict[int, list[int]] = {1: [], 2: [], 3: []}
+            # 1. Многоступенчатое плавное включение карманов Фазы 2 и Фазы 3 + TTL по числу использований (uses_left)
+            elite_chosen: list[int] = []
+            for target_ph in (2, 3):
+                pocket = self._elite_pockets[target_ph]
+                plen0 = len(pocket)
+                if plen0 < 8:
+                    target_picks = 0
+                elif plen0 < 20:
+                    target_picks = 1 if float(self._rng.random()) < 0.35 else 0
+                elif plen0 < 45:
+                    target_picks = 1
+                else:
+                    target_picks = 2
+
+                picked = 0
+                attempts = 0
+                while pocket and picked < target_picks and attempts < 12:
+                    attempts += 1
+                    plen = len(pocket)
+                    if plen == 0:
+                        break
+                    r_idx = int(self._rng.integers(0, plen))
+                    item = pocket[r_idx]
+                    ep_id, cand_idx, uses_left = item[0], item[1], item[2]
+                    if (
+                        uses_left > 0
+                        and 0 <= cand_idx < self._size
+                        and int(self._episode_ids[cand_idx]) == ep_id
+                        and self._is_valid_start(cand_idx)
+                    ):
+                        if cand_idx not in elite_chosen:
+                            elite_chosen.append(cand_idx)
+                            picked += 1
+                            item[2] -= 1
+                            if item[2] <= 0:
+                                if r_idx < plen - 1:
+                                    pocket[r_idx] = pocket[-1]
+                                pocket.pop()
+                    else:
+                        # Индекс уже перезаписан кольцевым указателем или исчерпал TTL — безопасно удаляем через swap-pop
+                        if r_idx < plen - 1:
+                            pocket[r_idx] = pocket[-1]
+                        pocket.pop()
+
+            # 2. Собираем свежие боевые и общие старты без искусственного перекоса в пользу сливов Фазы 3
+            combat_starts: list[int] = []
             any_starts: list[int] = []
-            max_tries = batch_size * 250
+            max_tries = batch_size * 220
 
             is_ring = (self._size == self.capacity) or (not self.allow_growth)
             max_cand = self._size if is_ring else (self._size - self.seq_len - 1)
@@ -197,56 +304,41 @@ class SequenceReplayBuffer:
                 if float(self._rng.random()) > freshness_prob:
                     continue
 
+                if self._is_timeout_ep[cand]:
+                    continue
                 seg_abs_rew = 0.0
                 has_terminal = False
-                max_ph = 1
                 for off in range(self.seq_len):
                     p_off = (cand + off) % self._size
                     seg_abs_rew += abs(float(self._rewards[p_off]))
                     if self._dones[p_off]:
                         has_terminal = True
-                    ph_v = int(self._phase_ids[p_off])
-                    if ph_v > max_ph:
-                        max_ph = ph_v
                 if seg_abs_rew > 0.5 or has_terminal:
-                    combat_by_phase[min(3, max_ph)].append(cand)
-                if (
-                    sum(len(v) for v in combat_by_phase.values()) >= batch_size
-                    and len(any_starts) >= batch_size
-                ):
+                    combat_starts.append(cand)
+                if len(combat_starts) >= batch_size and len(any_starts) >= batch_size:
                     break
 
-            if not any_starts:
+            if not any_starts and not elite_chosen:
                 raise RuntimeError("Не удалось найти непрерывную последовательность без разрыва эпизода.")
 
-            # Стратифицированная боевая половина батча по достигнутым фазам (защита от катастрофического забывания Фазы 1)
-            target_combat = batch_size // 2
-            chosen_combat: list[int] = []
-            active_phases = [ph for ph in (3, 2, 1) if combat_by_phase[ph]]
-            if active_phases:
-                idx_rr = 0
-                while len(chosen_combat) < target_combat:
-                    ph_k = active_phases[idx_rr % len(active_phases)]
-                    if combat_by_phase[ph_k]:
-                        chosen_combat.append(combat_by_phase[ph_k].pop(0))
-                    else:
-                        active_phases = [ph for ph in active_phases if combat_by_phase[ph]]
-                        if not active_phases:
-                            break
-                    idx_rr += 1
-
+            valid_starts.extend(elite_chosen)
+            target_combat = max(2, (batch_size - len(elite_chosen)) // 2)
+            chosen_combat = combat_starts[:target_combat]
             valid_starts.extend(chosen_combat)
+
             for c in any_starts:
                 if len(valid_starts) >= batch_size:
                     break
-                valid_starts.append(c)
+                if c not in valid_starts:
+                    valid_starts.append(c)
+            fallback_pool = any_starts if any_starts else elite_chosen
             while len(valid_starts) < batch_size:
-                valid_starts.append(any_starts[len(valid_starts) % len(any_starts)])
+                valid_starts.append(fallback_pool[len(valid_starts) % len(fallback_pool)])
 
             # Считаем средний возраст (насколько шагов назад от текущего _ptr лежат выбранные кадры)
             ages = [((self._ptr - s) % self._size) for s in valid_starts]
             avg_age_steps = float(sum(ages) / len(ages))
-            combat_share_pct = (len(chosen_combat) / max(1, len(valid_starts))) * 100.0
+            combat_share_pct = ((len(elite_chosen) + len(chosen_combat)) / max(1, len(valid_starts))) * 100.0
 
             # Копируем ссылки на JPEG-байты и метаданные под блокировкой, декодируем уже без блокировки
             needed_indices: set[int] = set()

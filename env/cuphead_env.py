@@ -236,6 +236,11 @@ class CupheadEnv(gym.Env):
             self._last_latest_rgb = latest_rgb
 
         self._current_level_mode = str(tel.get("level_mode", self._current_level_mode))
+        if "phase" in tel:
+            try:
+                tel["phase"] = max(1, min(3, int(tel["phase"])))
+            except (TypeError, ValueError):
+                tel["phase"] = 1
         reward = self.rewards.compute(tel)
 
         manual_exit = bool(tel.get("manual_exit", False)) or (not bool(tel.get("in_level", True)) and not self.mock_mode)
@@ -249,7 +254,10 @@ class CupheadEnv(gym.Env):
 
         # Выравнивание частоты 20 Hz выполняется по полному циклу шага в main.py (включая GPU-инференс)
 
-        applied_act = [cmd["horizontal"], cmd["vertical"], cmd["jump_parry"], cmd["special"]]
+        if self._current_level_mode.lower() == "plane":
+            applied_act = [cmd["horizontal"], cmd["vertical"], cmd["special"], 0]
+        else:
+            applied_act = [cmd["horizontal"], cmd["vertical"], cmd["jump_parry"], cmd["special"]]
         latency_ms = (time.perf_counter() - t0) * 1000.0
         obs = {"frames": frames, "hud": self._extract_hud(tel)}
         info = {

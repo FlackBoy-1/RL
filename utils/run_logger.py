@@ -75,6 +75,7 @@ class RunLogger:
         last_metrics: Dict[str, float],
         sample_batch: Optional[Dict[str, Any]] = None,
         recent_survivals: Optional[list[float]] = None,
+        phase_clear_rates: Optional[Dict[int, float]] = None,
     ) -> None:
         upd = int(getattr(trainer, "update_steps", 0))
         alpha = float(trainer.alpha[1:].mean().item()) if trainer.alpha.numel() > 1 else float(trainer.alpha.item())
@@ -129,9 +130,14 @@ class RunLogger:
                 pass
 
         alpha_phases = (
-            [round(float(x), 5) for x in trainer.alpha[1:].detach().cpu().tolist()]
+            [round(float(x), 5) for x in (trainer.alpha[1:].mean(dim=-1) if trainer.alpha.ndim > 1 else trainer.alpha[1:]).detach().cpu().tolist()]
             if trainer.alpha.numel() >= 4
             else [round(alpha, 5)]
+        )
+        alpha_heads_ph1 = (
+            [round(float(x), 5) for x in trainer.alpha[1].detach().cpu().tolist()]
+            if trainer.alpha.ndim > 1
+            else []
         )
         self.log_event(
             triggered_reason,
@@ -141,10 +147,15 @@ class RunLogger:
                 "update_steps": upd,
                 "alpha": round(alpha, 5),
                 "alpha_phases": alpha_phases,
+                "alpha_heads_ph1": alpha_heads_ph1,
                 "popart_mu": round(q1_mu, 4),
                 "popart_sigma": round(q1_sig, 4),
                 "q_batch_spread": round(q_spread, 4),
                 "winrate_pct": round(winrate * 100.0, 2),
+                "phase_clear_rates_pct": {
+                    f"ph{ph}": round(float(phase_clear_rates.get(ph, 0.0)) * 100.0, 1)
+                    for ph in (1, 2, 3)
+                } if phase_clear_rates else {"ph1": 0.0, "ph2": 0.0, "ph3": 0.0},
                 "avg_damage_20_pct": round(avg_dmg, 2),
                 "max_damage_pct": round(max_dmg, 2),
                 "avg_survival_20_sec": round(avg_surv, 2),

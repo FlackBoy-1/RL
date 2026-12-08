@@ -130,7 +130,7 @@ class HotConfig:
                 raise ValueError("boss_damage_scale должен быть в диапазоне (-10, 10).")
             if "hp_penalties" in rewards:
                 for key, val in rewards["hp_penalties"].items():
-                    if not isinstance(val, (int, float)) or val < -20 or val > 0:
+                    if not isinstance(val, (int, float)) or val < -100 or val > 0:
                         raise ValueError(f"Некорректное значение hp_penalties[{key}]: {val}")
 
         # Валидация time_scale в hardware_guard
