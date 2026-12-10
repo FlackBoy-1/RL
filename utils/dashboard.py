@@ -35,8 +35,11 @@ except ImportError:
 from utils.hot_config import HotConfig
 
 
-def _list_available_runs(default_db: Path) -> list[tuple[str, Path, int]]:
-    """Возвращает список (label, db_path, branch_id) всех доступных прогонов и веток."""
+_BRANCHES_CACHE: dict[Path, list[int]] = {}
+
+
+def _list_available_runs(default_db: Path, force_rescan: bool = False) -> list[tuple[str, Path, int]]:
+    """Возвращает список (label, db_path, branch_id) с кэшированием старых прогонов без блокировки SQLite."""
     items: list[tuple[str, Path, int]] = []
     runs_dir = Path("runs")
     if runs_dir.exists():
@@ -44,24 +47,29 @@ def _list_available_runs(default_db: Path) -> list[tuple[str, Path, int]]:
             [p for p in runs_dir.iterdir() if p.is_dir() and p.name.startswith("run_") and p.name[4:].isdigit()],
             key=lambda p: int(p.name[4:]),
         )
-        for fld in folders:
+        last_idx = len(folders) - 1
+        for idx, fld in enumerate(folders):
             db_p = fld / "metrics.db"
             if not db_p.exists():
                 continue
-            branches = [1]
-            try:
-                with sqlite3.connect(db_p, timeout=0.3) as conn:
-                    cols = {c[1] for c in conn.execute("PRAGMA table_info(episodes)").fetchall()}
-                    if "branch_id" in cols:
-                        rows = conn.execute(
-                            "SELECT DISTINCT COALESCE(branch_id, 1) FROM episodes ORDER BY 1 ASC"
-                        ).fetchall()
-                        if rows:
-                            branches = [int(r[0]) for r in rows]
-            except Exception:
-                pass
-            for b_id in branches:
-                lbl = f"{fld.name} (ветка #{b_id})" if len(branches) > 1 else fld.name
+            # Перечитываем ветки только для самого свежего прогона или при принудительном обновлении
+            if force_rescan or idx == last_idx or db_p not in _BRANCHES_CACHE:
+                branches = _BRANCHES_CACHE.get(db_p, [1])
+                try:
+                    uri = f"{db_p.resolve().as_uri()}?mode=ro"
+                    with sqlite3.connect(uri, uri=True, timeout=0.2) as conn:
+                        cols = {c[1] for c in conn.execute("PRAGMA table_info(episodes)").fetchall()}
+                        if "branch_id" in cols:
+                            rows = conn.execute(
+                                "SELECT DISTINCT COALESCE(branch_id, 1) FROM episodes ORDER BY 1 ASC"
+                            ).fetchall()
+                            if rows:
+                                branches = [int(r[0]) for r in rows]
+                    _BRANCHES_CACHE[db_p] = branches
+                except Exception:
+                    pass
+            for b_id in _BRANCHES_CACHE.get(db_p, [1]):
+                lbl = f"{fld.name} (ветка #{b_id})" if len(_BRANCHES_CACHE.get(db_p, [1])) > 1 else fld.name
                 items.append((lbl, db_p, b_id))
     if not items and default_db.exists():
         items.append(("default", default_db, 1))
@@ -153,13 +161,14 @@ def _fetch_run_bundle(
     branch_id: int,
     audit_reader: IncrementalAuditReader,
     ema_window: int = 15,
-    max_points: int = 1500,
+    max_points: int = 2500,
 ) -> Optional[dict[str, Any]]:
     if not db_path.exists():
         return None
     audit_reader.poll(db_path.parent / "events_audit.jsonl")
     try:
-        with sqlite3.connect(db_path, timeout=0.5) as conn:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=0.25) as conn:
             cols = {c[1] for c in conn.execute("PRAGMA table_info(episodes)").fetchall()}
             surv_col = "survival_sec" if "survival_sec" in cols else "0.0"
             ent_col = "entropy" if "entropy" in cols else "0.0"
@@ -219,9 +228,9 @@ def _fetch_run_bundle(
             ph_hist[2].append(1 if (ph_r >= 3 or won_ep) else 0)
         if ph_r >= 3:
             ph_hist[3].append(1 if won_ep else 0)
-        ph1_wrs.append((sum(ph_hist[1][-30:]) / len(ph_hist[1][-30:]) * 100.0) if ph_hist[1] else 0.0)
-        ph2_wrs.append((sum(ph_hist[2][-30:]) / len(ph_hist[2][-30:]) * 100.0) if ph_hist[2] else 0.0)
-        ph3_wrs.append((sum(ph_hist[3][-30:]) / len(ph_hist[3][-30:]) * 100.0) if ph_hist[3] else 0.0)
+        ph1_wrs.append((sum(ph_hist[1][-60:]) / len(ph_hist[1][-60:]) * 100.0) if ph_hist[1] else 0.0)
+        ph2_wrs.append((sum(ph_hist[2][-60:]) / len(ph_hist[2][-60:]) * 100.0) if ph_hist[2] else 0.0)
+        ph3_wrs.append((sum(ph_hist[3][-60:]) / len(ph_hist[3][-60:]) * 100.0) if ph_hist[3] else 0.0)
     train_rows = [
         r for r in asc
         if not bool(r[20]) and (abs(float(r[14] or 0.0)) + abs(float(r[15] or 0.0)) + abs(float(r[16] or 0.0))) > 1e-8
@@ -459,10 +468,21 @@ def _dashboard_process_entry(
 
         dpg.add_spacer(height=4)
 
-        # Верхний тулбар: [Сохранить PNG] + [Сравнить с прогоном] + Выпадающий список
+        def _on_reset_zoom() -> None:
+            state["pause_autoscroll"] = False
+            dpg.set_value("chk_pause_scroll", False)
+            state["force_refresh"] = True
+            for y_t in ("y_wr", "y_inv", "y_crt", "y_act", "y_alp_sig"):
+                dpg.fit_axis_data(y_t)
+            dpg.set_axis_limits("y_dmg", 0, 105)
+            dpg.set_axis_limits("y_alp", 0.0, 0.085)
+
+        # Верхний тулбар: [Сохранить PNG] + [Сбросить зум] + [Сравнить с прогоном]
         run_labels = [it[0] for it in runs_catalog] or ["default"]
         with dpg.group(horizontal=True):
             dpg.add_button(label="Сохранить PNG", callback=_on_save_png)
+            dpg.add_spacer(width=6)
+            dpg.add_button(label="Сбросить зум", callback=_on_reset_zoom)
             dpg.add_spacer(width=8)
             dpg.add_checkbox(label="Сравнить с прогоном", default_value=False, callback=_on_toggle_compare)
             dpg.add_combo(
@@ -695,6 +715,7 @@ def _dashboard_process_entry(
                     dpg.add_checkbox(
                         label="Пауза авто-обновления (зум)",
                         default_value=False,
+                        tag="chk_pause_scroll",
                         callback=lambda s, a: state.__setitem__("pause_autoscroll", bool(a)),
                     )
                     with dpg.group(tag="eye_controls_panel", show=False):
@@ -773,10 +794,14 @@ def _dashboard_process_entry(
                 state["hover_cache"] = md
                 pcp = md["phase_clear_pcts"]
 
+                anc_tags = [
+                    f"Ph{p}:{'Pro+' if pcp[p] >= 80.0 else ('Base' if pcp[p] >= 65.0 else '—')}"
+                    for p in (1, 2, 3)
+                ]
                 dpg.set_value("kpi_wr_dmg", f"WR:{wr * 100:.0f}% | Max:{md['best_dmg']:.1f}%")
                 dpg.set_value("kpi_boss", f"{boss} (#{int(ep)}) | Ph:{pcp[1]:.0f}/{pcp[2]:.0f}/{pcp[3]:.0f}%")
-                dpg.set_value("kpi_steps", f"{int(steps):,} шагов")
-                dpg.set_value("kpi_stage", "Прогрев буфера..." if is_warm else f"Обучение | Alpha: {alpha:.3f}")
+                dpg.set_value("kpi_steps", f"{int(steps):,} шагов | Alpha:{alpha:.3f}")
+                dpg.set_value("kpi_stage", "Прогрев буфера..." if is_warm else f"Якорь: {' '.join(anc_tags)}")
                 dpg.set_value("kpi_lat_sps", f"{p95:.2f} мс | {sps:.0f} ш/с")
                 dpg.set_value("kpi_ram", f"{ram_mb:.1f} МБ ({ram_r:.1f}x)")
                 dpg.set_value("kpi_gpu", f"{gpu_t:.0f}°C | {int(vram)} МБ")
@@ -955,7 +980,7 @@ def _dashboard_process_entry(
                     dpg.set_value("phase_hover_info", f"Фаза {hp_idx}: {cnt} смертей ({(cnt / max(1, tot_d)) * 100.0:.1f}% от {tot_d})")
 
             now = time.perf_counter()
-            if state["active_view"] == "6. Глаза нейросети (1x/F8)" and (now - last_eye_t >= 0.05):
+            if state["active_view"] == "6. Глаза нейросети (1x/F8)" and (now - last_eye_t >= 0.10):
                 last_eye_t = now
                 try:
                     if attn_mm is None:
@@ -966,11 +991,18 @@ def _dashboard_process_entry(
                         if frame_mm is None:
                             frame_mm = mmap.mmap(-1, 8 + w * h * 3, shm_name)
                         fid = struct.unpack("<i", frame_mm[:4])[0]
-                        raw = np.frombuffer(frame_mm[8 : 8 + w * h * 3], dtype=np.uint8).reshape((h, w, 3))
-                        attn_arr = np.frombuffer(attn_mm[1 : 1 + 18 * 32 * 4], dtype=np.float32).reshape((18, 32))
+                        raw = np.frombuffer(frame_mm[8 : 8 + w * h * 3], dtype=np.uint8).copy().reshape((h, w, 3))
+                        attn_arr = np.frombuffer(attn_mm[1 : 1 + 18 * 32 * 4], dtype=np.float32).copy().reshape((18, 32))
                         dpg.set_value("xray_tex", _render_xray_rgba(np.flipud(raw), attn_arr, state["eye_layer"]).ravel())
-                        dpg.set_value("eyes_status", f"LIVE 1.0x | Кадр #{fid} | Слой: {state['eye_layer']}")
+                        dpg.set_value("eyes_status", f"LIVE 1.0x (10 FPS) | Кадр #{fid} | Слой: {state['eye_layer']}")
                 except Exception:
+                    for m in (frame_mm, attn_mm):
+                        if m is not None:
+                            try:
+                                m.close()
+                            except Exception:
+                                pass
+                    frame_mm, attn_mm = None, None
                     dpg.set_value("eyes_status", "Ожидание подключения запущенной игры и main.py...")
 
             dpg.render_dearpygui_frame()

@@ -231,7 +231,7 @@ class SmartCheckpointManager:
                     "SELECT episode, won, winrate, boss_hp_left, phase_reached, survival_sec FROM episodes WHERE mode = 'train' AND COALESCE(branch_id, 1) = ? ORDER BY id ASC",
                     (int(branch_id),),
                 ).fetchall()
-            ph_h: dict[int, deque[int]] = {1: deque(maxlen=30), 2: deque(maxlen=30), 3: deque(maxlen=30)}
+            ph_h: dict[int, deque[int]] = {1: deque(maxlen=60), 2: deque(maxlen=60), 3: deque(maxlen=60)}
             for ep_v, won_v, wr_v, hp_l, ph_v, surv_v in rows:
                 won_b = bool(won_v)
                 ph_r = max(1, min(3, int(ph_v or 1)))
@@ -395,7 +395,9 @@ class AsyncRLRunner:
         self.metrics_db = MetricsLogger(self.run_logger.db_path)
         ckpt_ep_opt = int(self._ckpt_meta["episode"]) if (self._resumed_from_ckpt and "episode" in self._ckpt_meta) else None
         self._branch_id, self._branch_start_ep, self._branch_start_steps = self.metrics_db.resolve_branch(ckpt_ep_opt)
-        self._phase_clear_hist = self.metrics_db.load_phase_history(self._branch_id, maxlen=30)
+        self._phase_clear_hist = self.metrics_db.load_phase_history(self._branch_id, maxlen=60)
+        self._phase_no_hit_streaks: dict[int, int] = {1: 0, 2: 0, 3: 0}
+        self._last_actor_step_t: float = time.monotonic()
         self.ckpt_mgr.sync_from_db(self.metrics_db.db_path, self._ckpt_meta, branch_id=self._branch_id)
         if self._resumed_from_ckpt:
             self.run_logger.log_event(
@@ -449,12 +451,15 @@ class AsyncRLRunner:
         if not warmup_ready:
             return False
         ph = max(1, min(3, int(phase_id)))
+        # Не сбиваем случайной разведкой активную серию идеальных проходов фазы
+        if self._phase_no_hit_streaks.get(ph, 0) >= 1:
+            return False
         visits = len(self._phase_clear_hist[ph])
         # До набора 15 попыток на фазе не занижаем вероятность исследования по случайному выбросу
         cr = self._get_phase_clear_rates()[ph] if visits >= 15 else 0.0
-        # Единая щадящая разведка 6.25% (каждый 16-й забег) по всем фазам, чтобы не ломать редкие выходы на Ph2/Ph3
-        base_prob = 0.0625
-        min_prob = 0.02
+        # На Фазе 1 минимальная разведка 3.125% (каждый 32-й забег), на Фазах 2-3 — 6.25%
+        base_prob = 0.03125 if ph == 1 else 0.0625
+        min_prob = 0.015 if ph == 1 else 0.02
         t = min(1.0, max(0.0, cr / 0.80))
         prob = base_prob + (min_prob - base_prob) * t
         return bool(self._explore_rng.random() < prob)
@@ -506,6 +511,10 @@ class AsyncRLRunner:
         while not self._stop_event.is_set():
             if len(self.buffer) < warmup_steps:
                 time.sleep(0.05)
+                continue
+            # Не сжигаем TTL элитных карманов при долгой паузе/сворачивании игры (> 7.0 с без новых кадров)
+            if time.monotonic() - self._last_actor_step_t > 7.0:
+                time.sleep(0.10)
                 continue
             if not started_msg:
                 print(f"\n[Learner] Буфер прогрет ({len(self.buffer)} шагов)! Обучение запущено...\n")
@@ -704,6 +713,8 @@ class AsyncRLRunner:
 
                 self._current_level_mode = info.get("level_mode", "Level")
                 cur_active_phase = 1
+                phase_hp_start: dict[int, int] = {1: 3}
+                phase_hp_end: dict[int, int] = {}
                 warmup_ready = len(self.buffer) >= warmup_steps
                 is_explore_boost = self._roll_phase_explore(cur_active_phase, warmup_ready)
                 explore_phases_in_ep: list[int] = [cur_active_phase] if is_explore_boost else []
@@ -823,7 +834,10 @@ class AsyncRLRunner:
                     else:
                         self._attn_mm[0] = 0
                     if trunc and not term:
-                        timeout_pen = float(self.hot_cfg.get_nested("rewards", "timeout_penalty") or -20.0)
+                        base_timeout_pen = float(self.hot_cfg.get_nested("rewards", "timeout_penalty") or -12.0)
+                        hp_burn_cost = float(self.hot_cfg.get_nested("rewards", "damage_taken") or -8.0)
+                        rem_hp = max(1, int(tel_step.get("hero_hp", 1)))
+                        timeout_pen = base_timeout_pen - abs(hp_burn_cost) * rem_hp
                         reward += timeout_pen
                         self.env.rewards._episode_reward += timeout_pen
                         step_info["episode_reward"] = self.env.rewards.episode_reward
@@ -838,11 +852,16 @@ class AsyncRLRunner:
 
                     # 3. Замер чистого времени CPU (JPEG-сжатие + запись в буфер ОЗУ)
                     t0_cpu = time.perf_counter()
-                    cur_rgb = np.transpose(obs["frames"][-3:], (1, 2, 0))
+                    cur_rgb = step_info.get("latest_rgb")
+                    if cur_rgb is None:
+                        cur_rgb = np.transpose(obs["frames"][-3:], (1, 2, 0))
                     recorded_action = step_info.get("applied_action", action)
                     cur_phase_id = max(1, min(3, int(tel_step.get("phase", 1))))
+                    step_hero_hp = max(0, int(tel_step.get("hero_hp", 3)))
                     if cur_phase_id != cur_active_phase:
+                        phase_hp_end[cur_active_phase] = step_hero_hp
                         cur_active_phase = cur_phase_id
+                        phase_hp_start[cur_active_phase] = step_hero_hp
                         is_explore_boost = self._roll_phase_explore(cur_active_phase, len(self.buffer) >= warmup_steps)
                         if is_explore_boost and cur_active_phase not in explore_phases_in_ep:
                             explore_phases_in_ep.append(cur_active_phase)
@@ -855,6 +874,7 @@ class AsyncRLRunner:
                         phase_id=cur_phase_id,
                         truncated=bool(trunc and not term),
                     )
+                    self._last_actor_step_t = time.monotonic()
                     recent_cpu_ms.append((time.perf_counter() - t0_cpu) * 1000.0)
 
                     obs = next_obs
@@ -910,20 +930,36 @@ class AsyncRLRunner:
                     combat_hz = sps / max(1.0, actual_spd)
                 lm = self._last_learner_metrics
 
-                # Обновляем скользящий винрейт каждой достигнутой фазы
-                phase_reached = max(1, min(3, phase_reached))
-                self._phase_clear_hist[1].append(1 if (phase_reached >= 2 or won) else 0)
-                if phase_reached >= 2:
-                    self._phase_clear_hist[2].append(1 if (phase_reached >= 3 or won) else 0)
-                if phase_reached >= 3:
-                    self._phase_clear_hist[3].append(1 if won else 0)
-                phase_clear_rates = self._get_phase_clear_rates()
-                phase_visit_counts = self._get_phase_visit_counts()
-                self.trainer.update_phase_clear_rates(phase_clear_rates, visit_counts=phase_visit_counts)
-
                 last_ep = ep
                 last_wr = wr
                 hero_hp_end = int(tel_end.get("hero_hp", 0))
+                phase_reached = max(1, min(3, phase_reached))
+                phase_hp_end[phase_reached] = hero_hp_end
+
+                # Обновляем скользящий винрейт (окно 60) и пофазные серии прохождения без потери HP внутри самой фазы
+                ph_ok_map = {
+                    1: phase_reached >= 2 or won,
+                    2: phase_reached >= 3 or won,
+                    3: bool(won),
+                }
+                for p_id in range(1, phase_reached + 1):
+                    p_ok = ph_ok_map[p_id]
+                    self._phase_clear_hist[p_id].append(1 if p_ok else 0)
+                    hp_in = phase_hp_start.get(p_id, 3)
+                    hp_out = phase_hp_end.get(p_id, hero_hp_end)
+                    is_no_hit_ph = p_ok and (hp_out >= hp_in) and (hp_out > 0)
+                    if is_no_hit_ph:
+                        self._phase_no_hit_streaks[p_id] += 1
+                    elif p_id not in explore_phases_in_ep:
+                        self._phase_no_hit_streaks[p_id] = 0
+
+                phase_clear_rates = self._get_phase_clear_rates()
+                phase_visit_counts = self._get_phase_visit_counts()
+                self.trainer.update_phase_clear_rates(
+                    phase_clear_rates,
+                    visit_counts=phase_visit_counts,
+                    no_hit_streaks=self._phase_no_hit_streaks,
+                )
                 damage_pct = max(0.0, 100.0 - boss_left)
                 recent_damages.append(damage_pct)
                 recent_survivals.append(float(ingame_sec))
@@ -940,18 +976,20 @@ class AsyncRLRunner:
                     phase_clear_rates=phase_clear_rates,
                     phase_visit_counts=phase_visit_counts,
                 )
-                audit_batch = self.buffer.sample(8) if len(self.buffer) >= 128 else None
-                self.run_logger.check_and_log_snapshot(
-                    trainer=self.trainer,
-                    episode=ep,
-                    total_steps=total_steps,
-                    winrate=wr,
-                    recent_damages=recent_damages,
-                    last_metrics=lm,
-                    sample_batch=audit_batch,
-                    recent_survivals=recent_survivals,
-                    phase_clear_rates=phase_clear_rates,
-                )
+                if self.run_logger.should_log_snapshot(self.trainer):
+                    audit_batch = self.buffer.sample(8) if len(self.buffer) >= 128 else None
+                    with self._gpu_lock:
+                        self.run_logger.check_and_log_snapshot(
+                            trainer=self.trainer,
+                            episode=ep,
+                            total_steps=total_steps,
+                            winrate=wr,
+                            recent_damages=recent_damages,
+                            last_metrics=lm,
+                            sample_batch=audit_batch,
+                            recent_survivals=recent_survivals,
+                            phase_clear_rates=phase_clear_rates,
+                        )
                 self.metrics_db.log_episode({
                     "mode": "train",
                     "boss": self.boss or "current",
@@ -1006,11 +1044,12 @@ class AsyncRLRunner:
                     a2 = lm.get("alpha_ph2", lm.get("alpha", 0.0))
                     a3 = lm.get("alpha_ph3", lm.get("alpha", 0.0))
                     pcr = phase_clear_rates
+                    anc = self.trainer._phase_anchor_tiers
                     print(
                         f"   [Diag] Буфер: {int(ram_st['size']):,} | Upd: {int(lm.get('update_steps', 0)):,} | "
                         f"Возраст: ~{int(lm.get('avg_age_steps', 0)):,} | Боевых: {lm.get('combat_share_pct', 0.0):.0f}% | "
                         f"Alpha(Ph1/2/3): {a1:.3f}/{a2:.3f}/{a3:.3f} | Clear(Ph1/2/3): {pcr[1]*100:.0f}%/{pcr[2]*100:.0f}%/{pcr[3]*100:.0f}% | "
-                        f"MeanRew: {lm.get('batch_mean_rew', 0.0):+.3f}"
+                        f"Anchor: {anc[1]}/{anc[2]}/{anc[3]} | MeanRew: {lm.get('batch_mean_rew', 0.0):+.3f}"
                     )
 
         except KeyboardInterrupt:

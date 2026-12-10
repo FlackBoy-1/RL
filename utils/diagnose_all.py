@@ -1,14 +1,15 @@
 r"""
-diagnose_all.py — Единый диагностический комплекс Cuphead RL Agent.
+diagnose_all.py — Единый диагностический комплекс Cuphead RL Agent (v1.7.1).
 Объединяет:
-  [1] Live Pipeline Check (Shared Memory, ориентация кадра, Rewired управление, телеметрия, инференс)
+  [1] Live Pipeline Check (Shared Memory, ориентация кадра, Rewired управление, телеметрия)
   [2] Inter-Episode Window Benchmark (точное время Смерть -> Reset -> Старт боя на 1.0x)
-  [3] Learner & Buffer Benchmark (CPU многопоточный JPEG-декод vs GPU шаг vs Peak VRAM)
-  [4] CUDA Event Profiler & WDDM Gap Check (поэтапный замер ядер GPU + проверка деградации VRAM)
+  [3] Learner, CPU Actor & Buffer Benchmark (актуальные B и T из config.yaml + WDDM Check)
+  [4] CUDA Event Profiler (поэтапный замер ядер GPU: H2D, Augment, TargetEnc, Critic, n-step, Actor, SoftUpdate)
 
 Запуск: C:\RL\.venv\Scripts\python.exe diagnose_all.py
 """
 
+import copy
 import mmap
 import struct
 import sys
@@ -40,8 +41,6 @@ def _check_frame_content(frame_chw: np.ndarray) -> dict:
         "top_left_corner": top_left_corner,
         "likely_upside_down": (top_left_corner > bottom_left_hud * 1.8 and top_left_corner > 25.0),
     }
-
-
 def test_live_pipeline(config_path: str = "config.yaml") -> None:
     """1. Сквозная проверка моста C# <-> Python при открытой игре Cuphead."""
     print("\n" + "=" * 76)
@@ -157,21 +156,46 @@ def test_death_to_combat_window(config_path: str = "config.yaml", runs: int = 3)
     avg_win = float(np.mean(total_windows))
     print(f"-> Среднее бесплатное окно на 1.0x: {avg_win:.2f} с")
     return avg_win
-def test_buffer_and_wddm_gap(config_path: str = "config.yaml", target_window_s: float = 4.0) -> None:
-    """3. Бенчмарк многопоточного буфера + проверка WDDM VRAM деградации на свежих батчах."""
+def test_actor_and_learner_benchmark(config_path: str = "config.yaml", target_window_s: float = 4.0) -> None:
+    """3. Бенчмарк CPU Actor (threads=4), многопоточного буфера и GPU Learner на актуальных B и T из config.yaml."""
     print("\n" + "=" * 76)
-    print("[ТЕСТ 3] БЕНЧМАРК БУФЕРА (CPU JPEG) И ПРОВЕРКА WDDM VRAM ДЕГРАДАЦИИ")
+    print("[ТЕСТ 3] БЕНЧМАРК CPU ACTOR, БУФЕРА (JPEG) И GPU LEARNER (ИЗ CONFIG.YAML)")
     print("=" * 76)
 
+    torch.set_num_threads(4)
     cfg = HotConfig(config_path)
-    seq_len = int(cfg.get_nested("buffer", "sequence_length") or cfg.get_nested("training", "seq_len") or 20)
+    bs = int(cfg.get_nested("training", "batch_size") or 11)
+    seq_len = int(cfg.get_nested("buffer", "sequence_length") or cfg.get_nested("training", "seq_len") or 42)
+    n_step = int(cfg.get_nested("training", "n_step") or 12)
     jpeg_q = int(cfg.get_nested("buffer", "jpeg_quality") or 85)
 
     trainer = RecurrentSACTrainer(config_path)
     buf = SequenceReplayBuffer(capacity=2000, seq_len=seq_len, jpeg_quality=jpeg_q)
 
+    # 3.1 Замер скорости CPU Actor (как в бою на 20 Hz)
+    cpu_enc = copy.deepcopy(trainer.encoder).cpu().float().eval()
+    cpu_act = copy.deepcopy(trainer.actor).cpu().float().eval()
+    f_cpu = torch.randint(0, 256, (1, 12, 144, 256), dtype=torch.uint8)
+    h_cpu = torch.tensor([[1.0, 0.4, 1.0]], dtype=torch.float32)
+    hid_cpu = cpu_enc.init_hidden(1, torch.device("cpu"))
+
+    with torch.inference_mode():
+        for _ in range(5):
+            feat_c, hid_cpu, _, _ = cpu_enc(f_cpu, h_cpu, hid_cpu)
+            _ = cpu_act.sample(feat_c, level_mode="Level", deterministic=False)
+
+        actor_ms = []
+        for _ in range(40):
+            t0 = time.perf_counter()
+            feat_c, hid_cpu, _, _ = cpu_enc(f_cpu, h_cpu, hid_cpu)
+            _ = cpu_act.sample(feat_c, level_mode="Level", deterministic=False)
+            actor_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    print(f"CPU Actor (threads=4): p50 = {np.percentile(actor_ms, 50):.2f} мс | p95 = {np.percentile(actor_ms, 95):.2f} мс (бюджет 20 Hz = 50.0 мс)")
+
+    # 3.2 Заполнение буфера и бенчмарк Learner
     rng = np.random.default_rng(42)
-    for i in range(500):
+    for i in range(600):
         buf.add(
             rng.integers(0, 256, (144, 256, 3), dtype=np.uint8),
             np.array([1.0, 0.4, 1.0], dtype=np.float32),
@@ -180,70 +204,70 @@ def test_buffer_and_wddm_gap(config_path: str = "config.yaml", target_window_s: 
             i % 100 == 99,
         )
 
-    print(f"GPU: {torch.cuda.get_device_name(0)} | AMP dtype: {trainer._amp_dtype}")
+    gpu_name = torch.cuda.get_device_name(0) if trainer.device.type == "cuda" else "CPU"
+    print(f"GPU: {gpu_name} | AMP: {trainer._use_amp} ({trainer._amp_dtype}) | B={bs}, T={seq_len}, n_step={n_step}")
 
-    for bs in (8, 16):
+    if trainer.device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(trainer.device)
+
+    fixed_b = buf.sample(bs)
+    fixed_gpu_ms = []
+    for _ in range(5):
         if trainer.device.type == "cuda":
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats(trainer.device)
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        trainer.update(fixed_b, level_mode="Level")
+        if trainer.device.type == "cuda":
+            torch.cuda.synchronize()
+        fixed_gpu_ms.append((time.perf_counter() - t0) * 1000.0)
 
-        # 1) Один фиксированный батч (5 шагов)
-        fixed_b = buf.sample(bs)
-        fixed_gpu_ms = []
-        for _ in range(5):
-            if trainer.device.type == "cuda":
-                torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            trainer.update(fixed_b, level_mode="Level")
-            if trainer.device.type == "cuda":
-                torch.cuda.synchronize()
-            fixed_gpu_ms.append((time.perf_counter() - t0) * 1000.0)
+    fresh_cpu_ms, fresh_gpu_ms = [], []
+    for _ in range(10):
+        t0 = time.perf_counter()
+        b = buf.sample(bs)
+        t1 = time.perf_counter()
+        trainer.update(b, level_mode="Level")
+        if trainer.device.type == "cuda":
+            torch.cuda.synchronize()
+        t2 = time.perf_counter()
+        fresh_cpu_ms.append((t1 - t0) * 1000.0)
+        fresh_gpu_ms.append((t2 - t1) * 1000.0)
 
-        # 2) Свежий сэмпл на каждом шаге (10 шагов — ловит WDDM PCIe paging)
-        fresh_cpu_ms, fresh_gpu_ms = [], []
-        for _ in range(10):
-            t0 = time.perf_counter()
-            b = buf.sample(bs)
-            t1 = time.perf_counter()
-            trainer.update(b, level_mode="Level")
-            if trainer.device.type == "cuda":
-                torch.cuda.synchronize()
-            t2 = time.perf_counter()
-            fresh_cpu_ms.append((t1 - t0) * 1000.0)
-            fresh_gpu_ms.append((t2 - t1) * 1000.0)
+    avg_fixed = float(np.mean(fixed_gpu_ms))
+    avg_cpu = float(np.mean(fresh_cpu_ms))
+    avg_gpu = float(np.mean(fresh_gpu_ms))
+    avg_tot = avg_cpu + avg_gpu
+    peak_vram = torch.cuda.max_memory_allocated(trainer.device) / (1024**2) if trainer.device.type == "cuda" else 0.0
+    wddm_ratio = avg_gpu / max(1e-3, avg_fixed)
 
-        avg_fixed = float(np.mean(fixed_gpu_ms))
-        avg_cpu = float(np.mean(fresh_cpu_ms))
-        avg_gpu = float(np.mean(fresh_gpu_ms))
-        avg_tot = avg_cpu + avg_gpu
-        peak_vram = torch.cuda.max_memory_allocated(trainer.device) / (1024**2) if trainer.device.type == "cuda" else 0.0
-        wddm_ratio = avg_gpu / max(1e-3, avg_fixed)
+    print(f"\n--- Конфигурация из config.yaml: batch_size = {bs}, seq_len = {seq_len} ({bs * seq_len} кадров/батч) ---")
+    print(f"  CPU (многопоточный JPEG-декод):      {avg_cpu:6.1f} мс")
+    print(f"  GPU (фиксированный батч):            {avg_fixed:6.1f} мс")
+    print(f"  GPU (свежий батч каждый шаг):        {avg_gpu:6.1f} мс (коэф. WDDM-замедления: {wddm_ratio:.2f}x)")
+    print(f"  Итого 1 обновление (CPU + GPU):      {avg_tot:6.1f} мс (~{1000.0 / avg_tot:.2f} upd/сек)")
+    print(f"  Пиковая VRAM PyTorch:                {peak_vram:6.1f} МБ из 8192 МБ")
+    print(f"  Обновлений в окне {target_window_s:.2f} с:          ~{int(target_window_s / (avg_tot / 1000.0))} шт.")
+    if wddm_ratio > 1.35:
+        print("  [ВНИМАНИЕ] Обнаружена деградация скорости на свежих батчах (давление на WDDM VRAM)!")
 
-        print(f"\n--- Конфигурация batch_size = {bs}, seq_len = {seq_len} ---")
-        print(f"  CPU (многопоточный JPEG-декод):      {avg_cpu:6.1f} мс")
-        print(f"  GPU (фиксированный батч):            {avg_fixed:6.1f} мс")
-        print(f"  GPU (свежий батч каждый шаг):        {avg_gpu:6.1f} мс (коэф. WDDM-замедления: {wddm_ratio:.2f}x)")
-        print(f"  Итого 1 обновление (CPU + GPU):      {avg_tot:6.1f} мс (~{1000.0 / avg_tot:.2f} upd/сек)")
-        print(f"  Пиковая VRAM PyTorch:                {peak_vram:6.1f} МБ из 8192 МБ")
-        print(f"  Обновлений в окне {target_window_s:.2f} с:          ~{int(target_window_s / (avg_tot / 1000.0))} шт.")
-        if wddm_ratio > 1.35:
-            print("  [ВНИМАНИЕ] Обнаружена деградация скорости на свежих батчах (давление на WDDM VRAM)!")
-
-    del trainer, buf
+    del trainer, buf, cpu_enc, cpu_act
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 def test_cuda_events_breakdown(config_path: str = "config.yaml") -> None:
-    """4. Поэтапный профилировщик ядер CUDA (torch.cuda.Event) для поиска узкого места на GPU."""
-    print("\n" + "=" * 76)
-    print("[ТЕСТ 4] ПОЭТАПНЫЙ ПРОФИЛИРОВЩИК ЯДЕР GPU (CUDA EVENTS, B=16, T=24)")
-    print("=" * 76)
-
+    """4. Поэтапный профилировщик ядер CUDA (torch.cuda.Event) на актуальных B и T из config.yaml."""
     if not torch.cuda.is_available():
         print("CUDA недоступна, пропуск теста.")
         return
 
     trainer = RecurrentSACTrainer(config_path)
-    B, T = 16, 24
+    B = trainer.batch_size
+    T = trainer.seq_len
+
+    print("\n" + "=" * 76)
+    print(f"[ТЕСТ 4] ПОЭТАПНЫЙ ПРОФИЛИРОВЩИК ЯДЕР GPU (CUDA EVENTS, B={B}, T={T}, n_step={trainer.n_step})")
+    print("=" * 76)
+
     batch = {
         "raw_seq_frames": np.random.randint(0, 256, size=(B, T + 4, 3, 144, 256), dtype=np.uint8),
         "hud": np.random.rand(B, T, 3).astype(np.float32),
@@ -251,13 +275,14 @@ def test_cuda_events_breakdown(config_path: str = "config.yaml") -> None:
         "actions": np.random.randint(0, 2, size=(B, T, 4), dtype=np.int64),
         "rewards": np.random.randn(B, T, 1).astype(np.float32),
         "dones": np.zeros((B, T, 1), dtype=np.float32),
+        "phase_ids": np.ones((B, T, 1), dtype=np.int64),
     }
 
     for _ in range(3):
         trainer.update(batch, level_mode="Level")
     torch.cuda.synchronize()
 
-    stages = ["h2d", "augment_unfold", "target_enc", "online_enc_critic", "backward_critic", "actor_alpha", "soft_update"]
+    stages = ["h2d", "augment_unfold", "target_enc", "bellman_nstep", "online_enc_critic", "backward_critic", "actor_alpha", "soft_update"]
     events = {s: (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for s in stages}
     aug_dtype = trainer._amp_dtype if trainer._use_amp else torch.float32
 
@@ -269,6 +294,7 @@ def test_cuda_events_breakdown(config_path: str = "config.yaml") -> None:
     actions = torch.from_numpy(batch["actions"]).to(trainer.device, non_blocking=True)
     rewards = torch.from_numpy(batch["rewards"]).to(trainer.device, non_blocking=True)
     dones = torch.from_numpy(batch["dones"]).to(trainer.device, non_blocking=True)
+    phase_ids = torch.from_numpy(batch["phase_ids"]).to(trainer.device, non_blocking=True)
     events["h2d"][1].record()
 
     # 2. Augment + Unfold
@@ -283,24 +309,64 @@ def test_cuda_events_breakdown(config_path: str = "config.yaml") -> None:
     events["augment_unfold"][1].record()
 
     bi = min(trainer.burn_in, T - 2)
+    bi_target = min(2, bi)
+    t_offset = bi - bi_target
     act_train, rew_train, done_train = actions[:, bi:], rewards[:, bi:], dones[:, bi:]
+    phase_train = phase_ids[:, bi:]
+    step_alpha_heads = trainer._get_step_alpha_heads(phase_train, B, rew_train.shape[1], 4)
 
     # 3. Target Encoder
     events["target_enc"][0].record()
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=trainer._amp_dtype, enabled=trainer._use_amp):
-        all_next_feat, _, _, _ = trainer.target_encoder(next_frames, next_hud, None)
-        next_feat = all_next_feat[:, bi:]
+        all_next_feat, _, _, _ = trainer.target_encoder(next_frames[:, t_offset:], next_hud[:, t_offset:], None)
+        next_feat = all_next_feat[:, bi_target:]
     del next_frames
     events["target_enc"][1].record()
 
-    # 4. Online Encoder + Critic Forward
+    # 4. Bellman n-step Target
+    events["bellman_nstep"][0].record()
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=trainer._amp_dtype, enabled=trainer._use_amp):
+        next_q_denorm, _, next_head_ents = trainer._compute_expected_q_and_entropy(
+            next_feat, trainer.target_critic, level_mode="Level", use_denorm=True
+        )
+        next_q_clamped = torch.clamp(next_q_denorm, -50.0, 150.0)
+        ent_bonus_next = (step_alpha_heads * next_head_ents).sum(dim=-1, keepdim=True)
+        v_next = next_q_clamped + ent_bonus_next
+
+        n_st = min(trainer.n_step, rew_train.shape[1])
+        t_train = rew_train.shape[1]
+        pad_len = n_st - 1
+        rew_pad = F.pad(rew_train.squeeze(-1), (0, pad_len), value=0.0)
+        done_pad = F.pad(done_train.squeeze(-1), (0, pad_len), value=1.0)
+        v_pad = F.pad(v_next.squeeze(-1), (0, pad_len), value=0.0)
+
+        rew_win = rew_pad.unfold(1, n_st, 1)
+        done_win = done_pad.unfold(1, n_st, 1)
+        v_win = v_pad.unfold(1, n_st, 1)
+
+        alive_steps = 1.0 - done_win
+        alive_before = torch.cumprod(
+            torch.cat([torch.ones_like(alive_steps[..., :1]), alive_steps[..., :-1]], dim=-1),
+            dim=-1,
+        )
+        discounts = (trainer.gamma ** torch.arange(n_st, device=trainer.device, dtype=rew_train.dtype)).view(1, 1, n_st)
+        acc_r = (rew_win * alive_before * discounts).sum(dim=-1, keepdim=True)
+
+        step_indices = torch.arange(t_train, device=trainer.device).unsqueeze(1) + torch.arange(n_st, device=trainer.device).unsqueeze(0)
+        valid_lens = (step_indices < t_train).sum(dim=-1)
+        last_col = (valid_lens - 1).view(1, t_train, 1).expand(B, t_train, 1)
+
+        alive_after_last = torch.gather(alive_before * alive_steps, -1, last_col)
+        v_last = torch.gather(v_win, -1, last_col)
+        disc_last = (trainer.gamma ** valid_lens.to(dtype=rew_train.dtype)).view(1, t_train, 1)
+        y_target = acc_r + disc_last * alive_after_last * v_last
+
+    y_norm_q1 = trainer.critic.q1_head.normalize(y_target.float())
+    y_norm_q2 = trainer.critic.q2_head.normalize(y_target.float())
+    events["bellman_nstep"][1].record()
+    # 5. Online Encoder + Critic Forward
     events["online_enc_critic"][0].record()
     with torch.amp.autocast("cuda", dtype=trainer._amp_dtype, enabled=trainer._use_amp):
-        with torch.no_grad():
-            next_q_denorm, next_ent = trainer._compute_expected_q_and_entropy(next_feat, trainer.target_critic, "Level", True)
-            y_target = rew_train + trainer.gamma * (1.0 - done_train) * (torch.clamp(next_q_denorm, -50.0, 150.0) + trainer.alpha * next_ent)
-        y_norm_q1 = trainer.critic.q1_head.normalize(y_target.float())
-        y_norm_q2 = trainer.critic.q2_head.normalize(y_target.float())
         all_feat, _, all_z_emb, _ = trainer.encoder(frames, hud, None, burn_in=bi)
         feat, z_emb = all_feat[:, bi:], all_z_emb[:, bi:]
         q1_pred, q2_pred = trainer.critic(feat, act_train, level_mode="Level")
@@ -313,7 +379,7 @@ def test_cuda_events_breakdown(config_path: str = "config.yaml") -> None:
     del frames
     events["online_enc_critic"][1].record()
 
-    # 5. Critic + Encoder Backward
+    # 6. Critic + Encoder Backward
     events["backward_critic"][0].record()
     trainer.encoder_opt.zero_grad(set_to_none=True)
     trainer.critic_opt.zero_grad(set_to_none=True)
@@ -324,18 +390,19 @@ def test_cuda_events_breakdown(config_path: str = "config.yaml") -> None:
     trainer.critic_opt.step()
     events["backward_critic"][1].record()
 
-    # 6. Actor + Alpha
+    # 7. Actor + Alpha
     events["actor_alpha"][0].record()
     with torch.amp.autocast("cuda", dtype=trainer._amp_dtype, enabled=trainer._use_amp):
-        q_pi, ent_pi = trainer._compute_expected_q_and_entropy(feat.detach(), trainer.critic, "Level", False)
-        actor_loss = -(2.0 * q_pi + trainer.alpha * ent_pi).mean()
+        q_pi_norm, _, head_ents = trainer._compute_expected_q_and_entropy(feat.detach(), trainer.critic, "Level", False)
+        ent_bonus_pi = (step_alpha_heads * head_ents).sum(dim=-1, keepdim=True)
+        actor_loss = -(trainer.q_actor_weight * q_pi_norm + ent_bonus_pi).mean()
     trainer.actor_opt.zero_grad(set_to_none=True)
     actor_loss.backward()
     torch.nn.utils.clip_grad_norm_(trainer.actor.parameters(), trainer.grad_clip)
     trainer.actor_opt.step()
     events["actor_alpha"][1].record()
 
-    # 7. Soft Update
+    # 8. Soft Update
     events["soft_update"][0].record()
     trainer._soft_update(trainer.encoder, trainer.target_encoder)
     trainer._soft_update(trainer.critic, trainer.target_critic)
@@ -352,13 +419,13 @@ def test_cuda_events_breakdown(config_path: str = "config.yaml") -> None:
 
 def main() -> None:
     print("=" * 76)
-    print("CUPHEAD RL — ЕДИНЫЙ ДИАГНОСТИЧЕСКИЙ КОМПЛЕКС")
+    print("CUPHEAD RL — ЕДИНЫЙ ДИАГНОСТИЧЕСКИЙ КОМПЛЕКС (v1.7.1)")
     print("=" * 76)
     print("Выберите режим проверки:")
-    print("  [1] Только GPU/RAM бенчмарки и CUDA Profiler (без игры, Тесты 3 + 4)")
+    print("  [1] Только CPU Actor + GPU/RAM бенчмарки и CUDA Profiler (без игры, Тесты 3 + 4)")
     print("  [2] Только Live-проверка игры (SHM, Rewired, окно ресета, Тесты 1 + 2)")
     print("  [3] Прогнать ВСЁ подряд (полная сквозная проверка всех 4 тестов с игрой)")
-    choice = input("Ваш выбор [1/2/3] (Enter = 3): ").strip() or "3"
+    choice = input("Ваш выбор [1/2/3] (Enter = 1): ").strip() or "1"
 
     win_sec = 4.0
     if choice in ("2", "3"):
@@ -366,7 +433,7 @@ def main() -> None:
         win_sec = test_death_to_combat_window("config.yaml", runs=3)
 
     if choice in ("1", "3"):
-        test_buffer_and_wddm_gap("config.yaml", target_window_s=win_sec)
+        test_actor_and_learner_benchmark("config.yaml", target_window_s=win_sec)
         test_cuda_events_breakdown("config.yaml")
 
     print("\n" + "=" * 76)

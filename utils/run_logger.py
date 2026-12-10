@@ -65,6 +65,14 @@ class RunLogger:
                 total += float(p.detach().float().pow(2).sum().item())
         return float(total ** 0.5)
 
+    def should_log_snapshot(self, trainer: Any) -> bool:
+        upd = int(getattr(trainer, "update_steps", 0))
+        alpha = float(trainer.alpha[1:].mean().item()) if trainer.alpha.numel() > 1 else float(trainer.alpha.item())
+        for thr in self.ALPHA_THRESHOLDS:
+            if alpha <= thr and thr not in self._crossed_alphas:
+                return True
+        return upd > 0 and (upd - self._last_audit_upd) >= 250
+
     def check_and_log_snapshot(
         self,
         trainer: Any,
@@ -77,6 +85,8 @@ class RunLogger:
         recent_survivals: Optional[list[float]] = None,
         phase_clear_rates: Optional[Dict[int, float]] = None,
     ) -> None:
+        if not self.should_log_snapshot(trainer):
+            return
         upd = int(getattr(trainer, "update_steps", 0))
         alpha = float(trainer.alpha[1:].mean().item()) if trainer.alpha.numel() > 1 else float(trainer.alpha.item())
 
@@ -87,12 +97,9 @@ class RunLogger:
                 triggered_reason = f"alpha_crossed_{thr:.3f}"
                 break
 
-        if triggered_reason is None and upd > 0 and (upd - self._last_audit_upd) >= 250:
+        if triggered_reason is None:
             self._last_audit_upd = upd
             triggered_reason = f"periodic_upd_{upd}"
-
-        if triggered_reason is None:
-            return
 
         q1_mu = float(trainer.critic.q1_head.mu.item())
         q1_sig = float(trainer.critic.q1_head.sigma.item())

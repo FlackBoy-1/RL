@@ -179,13 +179,16 @@ class TwinQCritic(nn.Module):
     def forward_probs(
         self, features: torch.Tensor, probs_list: list[torch.Tensor], denorm: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Straight-Through дифференцируемый проход критика (исключает OOD-искажение на непрерывных probs)."""
+        """Дифференцируемый проход критика через Gumbel-Softmax (hard=True при обучении, argmax в eval)."""
         st_parts = []
         for p in probs_list:
-            pf = p.float()
-            idx = torch.argmax(pf, dim=-1)
-            hard = F.one_hot(idx, num_classes=pf.shape[-1]).float()
-            st_parts.append(hard - pf.detach() + pf)
+            pf = p.float().clamp_min(1e-6)
+            if self.training:
+                st_parts.append(F.gumbel_softmax(torch.log(pf), tau=0.6, hard=True, dim=-1))
+            else:
+                idx = torch.argmax(pf, dim=-1)
+                hard = F.one_hot(idx, num_classes=pf.shape[-1]).float()
+                st_parts.append(hard - pf.detach() + pf)
         vec = torch.cat(st_parts, dim=-1)
         if vec.shape[-1] < 12:
             pad = torch.zeros(*vec.shape[:-1], 12 - vec.shape[-1], device=vec.device, dtype=vec.dtype)

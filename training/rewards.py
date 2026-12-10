@@ -81,9 +81,12 @@ class RewardCalculator:
         """Вычисляет скалярную награду по телеметрии одного тика от BridgeServer."""
         reward = 0.0
         cur_timer = float(telemetry.get("timer", telemetry.get("episode_timer", 0.0)))
+        is_phase_change = bool(telemetry.get("phase_change", False))
 
-        # 1. Урон по боссу (линейно от снятых HP)
+        # 1. Урон по боссу (при скипе фазы / секретном боссе обнуляем скачок пула HP > 10% за тик)
         boss_dmg = float(telemetry.get("boss_damage", 0.0))
+        if is_phase_change and boss_dmg > 10.0:
+            boss_dmg = 0.0
         if boss_dmg > 0.0:
             reward += boss_dmg * self.boss_dmg_scale
             # Сбрасываем серию фарма миньонов, если агент снова бьёт босса

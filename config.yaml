@@ -51,10 +51,10 @@ training:
   lr_critic: 3e-4
   lr_alpha: 3e-3              # Плавная адаптация пофазной температуры энтропии (не форсировать, чтобы редкие фазы 2/3 дольше исследовались)
   gamma: 0.99                 # Расширенный горизонт ~154 шага (7.7 сек боя на 20 Hz)
-  n_step: 5                   # Многошаговый возврат (0.25 с) для быстрого проброса штрафов и урона назад по времени
+  n_step: 12                   # Многошаговый возврат (0.25 с) для быстрого проброса штрафов и урона назад по времени
   tau: 0.005                  # Стандартный коэффициент Polyak averaging
   init_alpha: 0.045           # Стартовая температура
-  target_entropy_ratio: 0.35  # Финальная доля от max_entropy после 1000 апдейтов
+  target_entropy_ratio: 0.25  # Финальная доля от max_entropy после 1000 апдейтов
   min_alpha_phases:
   - 0.022
   - 0.032
@@ -65,7 +65,7 @@ training:
   lr_decay_start_upd: 12000   # Начало плавного снижения LR против раздувания норм весов
   lr_decay_factor: 0.6        # Итоговый множитель LR после затухания
   batch_size: 11              # Догружаем свободный запас RTX 3050 без потери 19.8 Hz на CPU Actor
-  seq_len: 36                 # Расширенное окно памяти GRU (1.8 сек боя = 10 burn-in + 26 train)
+  seq_len: 42                 # Расширенное окно памяти GRU (1.8 сек боя = 10 burn-in + 26 train)
   burn_in_steps: 10           # Прогрев скрытого состояния GRU (0.5 сек)
   inverse_dynamics_weight: 0.35 # Вес вспомогательной задачи зрения
   popart_beta: 1e-4           # Медленное сглаживание PopArt
@@ -116,7 +116,7 @@ buffer:
   max_size: 80000
   elite_pocket_size: 4000
   elite_min_steps: 100
-  sequence_length: 36
+  sequence_length: 42
   jpeg_quality: 85
   burn_in_steps: 10
 checkpoints:

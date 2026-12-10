@@ -132,8 +132,17 @@ class SequenceReplayBuffer:
 
             if done:
                 if truncated:
-                    for ep_idx in self._cur_ep_indices:
-                        self._is_timeout_ep[ep_idx] = True
+                    # Помечаем только "пустую середину" таймаута: оставляем открытыми 50 шагов (2.5 с)
+                    # после последнего попадания по боссу и последние 50 шагов с финальным штрафом
+                    ep_indices = self._cur_ep_indices
+                    last_hit_pos = 0
+                    for pos, b_idx in enumerate(ep_indices):
+                        if float(self._rewards[b_idx]) > 0.05:
+                            last_hit_pos = pos
+                    mute_start = min(len(ep_indices), last_hit_pos + 50)
+                    mute_end = max(mute_start, len(ep_indices) - 50)
+                    for pos in range(mute_start, mute_end):
+                        self._is_timeout_ep[ep_indices[pos]] = True
                 else:
                     self._register_episode_elites(self._current_episode_id, self._cur_ep_indices)
                 self._cur_ep_indices = []
@@ -146,6 +155,16 @@ class SequenceReplayBuffer:
         for target_ph in (2, 3):
             ph_positions = [pos for pos, buf_idx in enumerate(indices) if int(self._phase_ids[buf_idx]) == target_ph]
             if len(ph_positions) < self.seq_len:
+                continue
+
+            # Определяем момент старта активного боя фазы (после анимации спавна нового босса)
+            combat_rel = next(
+                (i for i, p in enumerate(ph_positions) if float(self._rewards[indices[p]]) > 0.05),
+                min(len(ph_positions) - 1, 45),
+            )
+            # Если в первые 3.5 секунды (70 шагов) активного боя потеряно HP (reward <= -6.0) — эпизод бракуем
+            early_window = ph_positions[combat_rel : combat_rel + 70]
+            if any(float(self._rewards[indices[p]]) <= -6.0 for p in early_window):
                 continue
 
             # Оцениваем длительность в фазе, потерю HP (по штрафам <= -6.0) и нанесённый урон (по положительным наградам)
@@ -241,49 +260,43 @@ class SequenceReplayBuffer:
             if self._size < self.seq_len + self.stack_size + 2:
                 raise RuntimeError(f"Недостаточно шагов в буфере для сэмплирования: {self._size}")
 
-            # 1. Многоступенчатое плавное включение карманов Фазы 2 и Фазы 3 + TTL по числу использований (uses_left)
+            # 1. Элитные карманы отключены (v1.6.9): чистое сэмплирование из 80k-буфера без перекоса распределения
             elite_chosen: list[int] = []
             for target_ph in (2, 3):
                 pocket = self._elite_pockets[target_ph]
-                plen0 = len(pocket)
-                if plen0 < 8:
-                    target_picks = 0
-                elif plen0 < 20:
-                    target_picks = 1 if float(self._rng.random()) < 0.35 else 0
-                elif plen0 < 45:
-                    target_picks = 1
-                else:
-                    target_picks = 2
+                target_picks = 0
 
                 picked = 0
                 attempts = 0
                 while pocket and picked < target_picks and attempts < 12:
                     attempts += 1
-                    plen = len(pocket)
-                    if plen == 0:
+                    try:
+                        plen = len(pocket)
+                        if plen == 0:
+                            break
+                        r_idx = int(self._rng.integers(0, plen))
+                        item = pocket[r_idx]
+                        ep_id, cand_idx, uses_left = item[0], item[1], item[2]
+                        if (
+                            uses_left > 0
+                            and 0 <= cand_idx < self._size
+                            and int(self._episode_ids[cand_idx]) == ep_id
+                            and self._is_valid_start(cand_idx)
+                        ):
+                            if cand_idx not in elite_chosen:
+                                elite_chosen.append(cand_idx)
+                                picked += 1
+                                item[2] -= 1
+                                if item[2] <= 0:
+                                    if r_idx < plen - 1:
+                                        pocket[r_idx] = pocket[-1]
+                                    pocket.pop()
+                        else:
+                            if r_idx < plen - 1:
+                                pocket[r_idx] = pocket[-1]
+                            pocket.pop()
+                    except IndexError:
                         break
-                    r_idx = int(self._rng.integers(0, plen))
-                    item = pocket[r_idx]
-                    ep_id, cand_idx, uses_left = item[0], item[1], item[2]
-                    if (
-                        uses_left > 0
-                        and 0 <= cand_idx < self._size
-                        and int(self._episode_ids[cand_idx]) == ep_id
-                        and self._is_valid_start(cand_idx)
-                    ):
-                        if cand_idx not in elite_chosen:
-                            elite_chosen.append(cand_idx)
-                            picked += 1
-                            item[2] -= 1
-                            if item[2] <= 0:
-                                if r_idx < plen - 1:
-                                    pocket[r_idx] = pocket[-1]
-                                pocket.pop()
-                    else:
-                        # Индекс уже перезаписан кольцевым указателем или исчерпал TTL — безопасно удаляем через swap-pop
-                        if r_idx < plen - 1:
-                            pocket[r_idx] = pocket[-1]
-                        pocket.pop()
 
             # 2. Собираем свежие боевые и общие старты без искусственного перекоса в пользу сливов Фазы 3
             combat_starts: list[int] = []
@@ -297,22 +310,23 @@ class SequenceReplayBuffer:
                 cand = int(self._rng.integers(min_cand, max_cand))
                 if not self._is_valid_start(cand):
                     continue
+                # Исключаем пустую середину таймаута из обеих выборок (вход и финал со штрафом остаются доступными)
+                if self._is_timeout_ep[cand]:
+                    continue
                 any_starts.append(cand)
 
                 age_steps = (self._ptr - cand) % self._size
                 freshness_prob = max(0.15, 1.0 - (age_steps / max(1.0, float(self._size))) * 0.85)
                 if float(self._rng.random()) > freshness_prob:
                     continue
-
-                if self._is_timeout_ep[cand]:
-                    continue
-                seg_abs_rew = 0.0
-                has_terminal = False
-                for off in range(self.seq_len):
-                    p_off = (cand + off) % self._size
-                    seg_abs_rew += abs(float(self._rewards[p_off]))
-                    if self._dones[p_off]:
-                        has_terminal = True
+                end_pos = cand + self.seq_len
+                if end_pos <= self._size:
+                    seg_abs_rew = float(np.abs(self._rewards[cand:end_pos]).sum())
+                    has_terminal = bool(self._dones[cand:end_pos].any())
+                else:
+                    idxs = (np.arange(self.seq_len) + cand) % self._size
+                    seg_abs_rew = float(np.abs(self._rewards[idxs]).sum())
+                    has_terminal = bool(self._dones[idxs].any())
                 if seg_abs_rew > 0.5 or has_terminal:
                     combat_starts.append(cand)
                 if len(combat_starts) >= batch_size and len(any_starts) >= batch_size:
@@ -326,11 +340,13 @@ class SequenceReplayBuffer:
             chosen_combat = combat_starts[:target_combat]
             valid_starts.extend(chosen_combat)
 
+            valid_set = set(valid_starts)
             for c in any_starts:
                 if len(valid_starts) >= batch_size:
                     break
-                if c not in valid_starts:
+                if c not in valid_set:
                     valid_starts.append(c)
+                    valid_set.add(c)
             fallback_pool = any_starts if any_starts else elite_chosen
             while len(valid_starts) < batch_size:
                 valid_starts.append(fallback_pool[len(valid_starts) % len(fallback_pool)])
