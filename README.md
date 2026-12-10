@@ -170,3 +170,10 @@ C:\RL\.venv\Scripts\python.exe main.py eval --checkpoint runs/run_024/checkpoint
 ## 📝 Лицензия / License
 
 Проект распространяется под лицензией MIT / Released under the MIT License.
+
+---
+
+## 💖 Поддержка проекта / Support the Project
+
+* **🇷🇺 RU:** Все эксперименты в этом репозитории сейчас обучаются на одной домашней видеокарте **RTX 3050 (8 ГБ)** и **16 ГБ ОЗУ**. Если архитектура, бенчмарки или разбор R&D-кейсов оказались для вас полезными и вы хотите поддержать сбор на апгрейд железа для ускорения обучения на всех островах *Cuphead*, поддержать проект можно через **[DonationAlerts](https://www.donationalerts.com/r/flackboy)**.
+* **🇬🇧 EN:** All experiments in this repository are currently trained on a single consumer **RTX 3050 (8GB)** and **16GB RAM**. If you find the architecture, benchmarks, or post-mortem case studies useful and would like to help fund a GPU/RAM upgrade for faster training across all *Cuphead* islands, you can support the project via **[DonationAlerts](https://www.donationalerts.com/r/flackboy)**.
