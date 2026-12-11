@@ -504,6 +504,7 @@ class AsyncRLRunner:
         import torch
         started_msg = False
         initial_updates = self.trainer.update_steps
+        initial_total_added = int(getattr(self.buffer, "total_added", len(self.buffer)))
         combat_updates = 0
         # Actor перенесён на CPU (19.8 Hz), поэтому GPU в бою полностью свободен — убираем искусственный тормоз
         min_combat_cooldown_sec = 0.03
@@ -542,7 +543,7 @@ class AsyncRLRunner:
             else:
                 # Используем монотонный счётчик total_added, чтобы боевые апдейты не отключались при заполнении буфера!
                 total_added = int(getattr(self.buffer, "total_added", len(self.buffer)))
-                new_steps_since_start = max(0, total_added - warmup_steps)
+                new_steps_since_start = max(0, total_added - initial_total_added - warmup_steps)
                 if combat_updates * 14 >= new_steps_since_start + 28:
                     time.sleep(0.02)
                     continue
@@ -551,8 +552,9 @@ class AsyncRLRunner:
                     continue
 
             total_added_all = int(getattr(self.buffer, "total_added", len(self.buffer)))
+            session_steps = max(0, total_added_all - initial_total_added)
             session_updates = self.trainer.update_steps - initial_updates
-            if session_updates * 5 >= total_added_all:
+            if session_updates * 5 >= session_steps:
                 time.sleep(0.02)
                 continue
 
@@ -835,7 +837,7 @@ class AsyncRLRunner:
                         self._attn_mm[0] = 0
                     if trunc and not term:
                         base_timeout_pen = float(self.hot_cfg.get_nested("rewards", "timeout_penalty") or -12.0)
-                        hp_burn_cost = float(self.hot_cfg.get_nested("rewards", "damage_taken") or -8.0)
+                        hp_burn_cost = float(self.hot_cfg.get_nested("rewards", "hp_penalties", "lost_3rd") or -8.0)
                         rem_hp = max(1, int(tel_step.get("hero_hp", 1)))
                         timeout_pen = base_timeout_pen - abs(hp_burn_cost) * rem_hp
                         reward += timeout_pen

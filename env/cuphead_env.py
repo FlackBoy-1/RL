@@ -255,7 +255,8 @@ class CupheadEnv(gym.Env):
         # Выравнивание частоты 20 Hz выполняется по полному циклу шага в main.py (включая GPU-инференс)
 
         if self._current_level_mode.lower() == "plane":
-            applied_act = [cmd["horizontal"], cmd["vertical"], cmd["special"], 0]
+            raw_plane_spec = max(0, min(2, int(action[2]))) if len(action) > 2 else 0
+            applied_act = [cmd["horizontal"], cmd["vertical"], raw_plane_spec, 0]
         else:
             applied_act = [cmd["horizontal"], cmd["vertical"], cmd["jump_parry"], cmd["special"]]
         latency_ms = (time.perf_counter() - t0) * 1000.0

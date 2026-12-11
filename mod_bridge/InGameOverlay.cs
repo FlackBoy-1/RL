@@ -98,6 +98,7 @@ namespace CupheadRLBridge
 
         private void OnGUI()
         {
+            if (Event.current.type != EventType.Repaint) return;
             InitStyles();
 
             int attempt, hp, phase, phaseTotal, actH, actV, actSpec;

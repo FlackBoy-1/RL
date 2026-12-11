@@ -204,17 +204,19 @@ class VisionCore(nn.Module):
         """
         Кодирует батч картинок (N, 12, 144, 256) в представление [I_t, dI_1, dI_2, dI_3] -> (z_t [N, 384], attn_map [N, 1, 18, 32]).
         """
+        target_dtype = torch.float32 if frames.dtype == torch.uint8 else frames.dtype
         if frames.dtype == torch.uint8:
             x_raw = frames.float().div_(255.0)
         else:
-            x_raw = frames
+            # Считаем межкадровые разности строго в FP32, чтобы не терять сдвиги в 1-2 градации цвета в BF16
+            x_raw = frames.float()
 
         # Стек имеет порядок [t-3, t-2, t-1, t]. Выделяем текущий кадр I_t и 3 разности движения (центрированные в 0.5)
         f0, f1, f2, f3 = x_raw[:, 0:3], x_raw[:, 3:6], x_raw[:, 6:9], x_raw[:, 9:12]
         d1 = (f3 - f2).mul_(0.5).add_(0.5)
         d2 = (f2 - f1).mul_(0.5).add_(0.5)
         d3 = (f1 - f0).mul_(0.5).add_(0.5)
-        x = torch.cat([f3, d1, d2, d3], dim=1)
+        x = torch.cat([f3, d1, d2, d3], dim=1).to(dtype=target_dtype)
 
         if x.is_cuda:
             x = x.contiguous(memory_format=torch.channels_last)

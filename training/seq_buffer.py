@@ -310,23 +310,26 @@ class SequenceReplayBuffer:
                 cand = int(self._rng.integers(min_cand, max_cand))
                 if not self._is_valid_start(cand):
                     continue
-                # Исключаем пустую середину таймаута из обеих выборок (вход и финал со штрафом остаются доступными)
-                if self._is_timeout_ep[cand]:
-                    continue
+                end_pos = cand + self.seq_len
+                if end_pos <= self._size:
+                    # Исключаем любой отрезок, заходящий в пустую середину таймаута
+                    if bool(self._is_timeout_ep[cand:end_pos].any()):
+                        continue
+                    seg_abs_rew = float(np.abs(self._rewards[cand:end_pos]).sum())
+                    has_terminal = bool(self._dones[cand:end_pos].any())
+                else:
+                    idxs = (np.arange(self.seq_len) + cand) % self._size
+                    if bool(self._is_timeout_ep[idxs].any()):
+                        continue
+                    seg_abs_rew = float(np.abs(self._rewards[idxs]).sum())
+                    has_terminal = bool(self._dones[idxs].any())
+
                 any_starts.append(cand)
 
                 age_steps = (self._ptr - cand) % self._size
                 freshness_prob = max(0.15, 1.0 - (age_steps / max(1.0, float(self._size))) * 0.85)
                 if float(self._rng.random()) > freshness_prob:
                     continue
-                end_pos = cand + self.seq_len
-                if end_pos <= self._size:
-                    seg_abs_rew = float(np.abs(self._rewards[cand:end_pos]).sum())
-                    has_terminal = bool(self._dones[cand:end_pos].any())
-                else:
-                    idxs = (np.arange(self.seq_len) + cand) % self._size
-                    seg_abs_rew = float(np.abs(self._rewards[idxs]).sum())
-                    has_terminal = bool(self._dones[idxs].any())
                 if seg_abs_rew > 0.5 or has_terminal:
                     combat_starts.append(cand)
                 if len(combat_starts) >= batch_size and len(any_starts) >= batch_size:

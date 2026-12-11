@@ -9,6 +9,20 @@ namespace CupheadRLBridge
         internal static float LastRestartRealtime = -10f;
         internal static float EpisodeDoneSinceRealtime = -1f;
 
+        private static void ResetPendingStateLocked()
+        {
+            Patch_Timeline_DealDamage.LastTimelineDamage = 0f;
+            Plugin.State.PendingBossDamage = 0f;
+            Plugin.State.PendingMinionDamage = 0f;
+            Plugin.State.PendingDamageTaken = 0;
+            Plugin.State.PendingParries = 0;
+            Plugin.State.PendingPhaseChange = false;
+            Plugin.State.BossHpCurrent = 0f;
+            Plugin.State.BossHpMax = 1f;
+            Plugin.State.PhaseHpPercent = 100f;
+            Plugin.State.EpisodeReward = 0f;
+        }
+
         public static void RestartEpisode()
         {
             lock (Plugin.StateLock)
@@ -22,6 +36,7 @@ namespace CupheadRLBridge
                 Plugin.State.BossPhase = 1;
                 Plugin.State.EpisodeTimer = 0f;
                 Plugin.State.AttemptCount++;
+                ResetPendingStateLocked();
             }
             LastRestartRealtime = Time.realtimeSinceStartup;
             EpisodeDoneSinceRealtime = -1f;
@@ -44,6 +59,7 @@ namespace CupheadRLBridge
                 Plugin.State.BossPhase = 1;
                 Plugin.State.EpisodeTimer = 0f;
                 Plugin.State.AttemptCount++;
+                ResetPendingStateLocked();
             }
             try
             {

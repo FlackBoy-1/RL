@@ -45,11 +45,11 @@ class PopArtLayer(nn.Module):
         return (target_q - self.mu) / self.sigma
 
     @torch.no_grad()
-    def update_stats(self, targets: torch.Tensor) -> None:
+    def update_stats(self, targets: torch.Tensor) -> float:
         """Обновляет скользящие среднее/дисперсию и сохраняет неизменным ненормализованный выход."""
         flat = targets.detach().float().reshape(-1)
         if flat.numel() == 0:
-            return
+            return 1.0
 
         batch_mean = flat.mean()
         batch_sq_mean = (flat ** 2).mean()
@@ -68,6 +68,7 @@ class PopArtLayer(nn.Module):
         scale = old_sigma / self.sigma
         self.linear.weight.mul_(scale)
         self.linear.bias.mul_(scale).add_((old_mu - self.mu) / self.sigma)
+        return float(scale.item())
 class MultiDiscreteActor(nn.Module):
     """Актор с факторизованным пространством действий и сменными головами Ground / Plane."""
 
@@ -165,6 +166,15 @@ class TwinQCritic(nn.Module):
         )
         self.q2_head = PopArtLayer(256, beta=popart_beta)
 
+        # Предвычисленные таблицы всех комбинаций действий (72 для Level и 27 для Plane)
+        # для точного аналитического матожидания E_{a ~ pi}[Q(s, a)] без Straight-Through argmax
+        for mode_key, dims in (("level", MultiDiscreteActor.GROUND_DIMS), ("plane", MultiDiscreteActor.PLANE_DIMS)):
+            grids = torch.meshgrid([torch.arange(d, dtype=torch.long) for d in dims], indexing="ij")
+            combos = torch.stack([g.reshape(-1) for g in grids], dim=-1)  # (K_tot, num_axes)
+            oh = self.encode_actions(combos, level_mode=mode_key)         # (K_tot, 12)
+            self.register_buffer(f"_all_combos_{mode_key}", combos, persistent=False)
+            self.register_buffer(f"_all_oh_{mode_key}", oh, persistent=False)
+
     @staticmethod
     def encode_actions(actions: torch.Tensor, level_mode: str = "Level") -> torch.Tensor:
         """Переводит индексы действий в фиксированный one-hot вектор длиной 12."""
@@ -177,28 +187,42 @@ class TwinQCritic(nn.Module):
         return vec
 
     def forward_probs(
-        self, features: torch.Tensor, probs_list: list[torch.Tensor], denorm: bool = True
+        self,
+        features: torch.Tensor,
+        probs_list: list[torch.Tensor],
+        level_mode: str = "Level",
+        denorm: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Дифференцируемый проход критика через Gumbel-Softmax (hard=True при обучении, argmax в eval)."""
-        st_parts = []
-        for p in probs_list:
-            pf = p.float().clamp_min(1e-6)
-            if self.training:
-                st_parts.append(F.gumbel_softmax(torch.log(pf), tau=0.6, hard=True, dim=-1))
-            else:
-                idx = torch.argmax(pf, dim=-1)
-                hard = F.one_hot(idx, num_classes=pf.shape[-1]).float()
-                st_parts.append(hard - pf.detach() + pf)
-        vec = torch.cat(st_parts, dim=-1)
-        if vec.shape[-1] < 12:
-            pad = torch.zeros(*vec.shape[:-1], 12 - vec.shape[-1], device=vec.device, dtype=vec.dtype)
-            vec = torch.cat([vec, pad], dim=-1)
-        inp = torch.cat([features.float(), vec], dim=-1)
-        q1 = self.q1_head(self.q1_trunk(inp))
-        q2 = self.q2_head(self.q2_trunk(inp))
+        """Точное аналитическое матожидание E_{a ~ pi}[Q(s, a)] по всем 72 (Level) или 27 (Plane) комбинациям."""
+        is_plane = level_mode.lower() == "plane"
+        combos = self._all_combos_plane if is_plane else self._all_combos_level  # (K_tot, M)
+        all_oh = self._all_oh_plane if is_plane else self._all_oh_level          # (K_tot, 12)
+        k_tot = combos.shape[0]
+
+        lead_shape = features.shape[:-1]
+        feat_flat = features.float().reshape(-1, features.shape[-1])             # (N, 256)
+        n = feat_flat.shape[0]
+
+        # Совместная вероятность каждой из K_tot комбинаций: P(a_1, ..., a_M) = prod_i pi_i(a_i)
+        joint_probs = torch.ones((n, k_tot), device=feat_flat.device, dtype=torch.float32)
+        for axis_i, p in enumerate(probs_list):
+            p_flat = p.float().reshape(n, -1)                                    # (N, D_i)
+            joint_probs = joint_probs * p_flat[:, combos[:, axis_i]]             # (N, K_tot)
+
+        # Единый матричный проход критика по всем (N * K_tot) парам (s, a)
+        feat_exp = feat_flat.unsqueeze(1).expand(n, k_tot, -1)                   # (N, K_tot, 256)
+        oh_exp = all_oh.unsqueeze(0).expand(n, k_tot, -1)                        # (N, K_tot, 12)
+        inp = torch.cat([feat_exp, oh_exp], dim=-1).reshape(n * k_tot, -1)       # (N * K_tot, 268)
+
+        q1_all = self.q1_head(self.q1_trunk(inp)).view(n, k_tot)
+        q2_all = self.q2_head(self.q2_trunk(inp)).view(n, k_tot)
+
+        q1_exp = (joint_probs * q1_all).sum(dim=-1, keepdim=True).view(*lead_shape, 1)
+        q2_exp = (joint_probs * q2_all).sum(dim=-1, keepdim=True).view(*lead_shape, 1)
+
         if denorm:
-            return self.q1_head.denormalize(q1), self.q2_head.denormalize(q2)
-        return q1, q2
+            return self.q1_head.denormalize(q1_exp), self.q2_head.denormalize(q2_exp)
+        return q1_exp, q2_exp
 
     def forward(
         self, features: torch.Tensor, actions: torch.Tensor, level_mode: str = "Level"

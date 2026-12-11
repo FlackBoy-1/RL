@@ -54,7 +54,7 @@ training:
   n_step: 12                   # Многошаговый возврат (0.25 с) для быстрого проброса штрафов и урона назад по времени
   tau: 0.005                  # Стандартный коэффициент Polyak averaging
   init_alpha: 0.045           # Стартовая температура
-  target_entropy_ratio: 0.25  # Финальная доля от max_entropy после 1000 апдейтов
+  target_entropy_ratio: 0.18  # Финальная доля от max_entropy после 1000 апдейтов
   min_alpha_phases:
   - 0.022
   - 0.032

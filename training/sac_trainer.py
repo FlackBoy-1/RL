@@ -142,7 +142,17 @@ class RecurrentSACTrainer:
         use_fused = self.device.type == "cuda"
         self.encoder_opt = torch.optim.AdamW(self.encoder.parameters(), lr=self.lr_encoder, weight_decay=0.0, fused=use_fused)
         self.actor_opt = torch.optim.AdamW(self.actor.parameters(), lr=self.lr_actor, weight_decay=1e-5, fused=use_fused)
-        self.critic_opt = torch.optim.AdamW(self.critic.parameters(), lr=self.lr_critic, weight_decay=1e-5, fused=use_fused)
+        critic_head_params = list(self.critic.q1_head.parameters()) + list(self.critic.q2_head.parameters())
+        critic_head_ids = {id(p) for p in critic_head_params}
+        critic_trunk_params = [p for p in self.critic.parameters() if id(p) not in critic_head_ids]
+        self.critic_opt = torch.optim.AdamW(
+            [
+                {"params": critic_trunk_params, "weight_decay": 1e-5},
+                {"params": critic_head_params, "weight_decay": 0.0},
+            ],
+            lr=self.lr_critic,
+            fused=use_fused,
+        )
         self.alpha_opt = torch.optim.Adam([self.log_alpha], lr=self.lr_alpha)
 
         # Независимый 4-ступенчатый KL-якорь по фазам: None -> Base -> Refined -> Pro -> Master
@@ -353,7 +363,7 @@ class RecurrentSACTrainer:
         probs_list, log_probs_list = self.actor.evaluate_probs(features, level_mode=level_mode)
         head_entropies = torch.cat([-(p * lp).sum(dim=-1, keepdim=True) for p, lp in zip(probs_list, log_probs_list)], dim=-1)
         entropy = head_entropies.sum(dim=-1, keepdim=True)
-        q1, q2 = critic_net.forward_probs(features, probs_list, denorm=use_denorm)
+        q1, q2 = critic_net.forward_probs(features, probs_list, level_mode=level_mode, denorm=use_denorm)
         min_q = torch.min(q1, q2)
         return min_q, entropy, head_entropies
 
@@ -503,16 +513,19 @@ class RecurrentSACTrainer:
             self.encoder_opt.step()
             self.critic_opt.step()
 
-        # 5. Масштабно-инвариантное обновление Actor с компенсацией popart_sigma и KL-якорем освоенных фаз
+        # 5. Масштабно-инвариантное обновление Actor: все члены приведены к единой нормализованной шкале PopArt (1 / sigma)
         feat_det = feat.detach()
+        popart_sigma = (
+            0.5 * (self.critic.q1_head.sigma + self.critic.q2_head.sigma).detach().float().clamp(min=1e-4)
+        )
         with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_amp):
             q_pi_norm, ent_pi, head_ents = self._compute_expected_q_and_entropy(
                 feat_det, self.critic, level_mode=level_mode, use_denorm=False
             )
-            ent_bonus_pi = (step_alpha_heads * head_ents).sum(dim=-1, keepdim=True)
+            ent_bonus_pi = (step_alpha_heads * head_ents).sum(dim=-1, keepdim=True) / popart_sigma
             actor_loss = -(self.q_actor_weight * q_pi_norm + ent_bonus_pi).mean()
 
-            # Независимый пофазный 4-ступенчатый KL-якорь
+            # Независимый пофазный 4-ступенчатый KL-якорь (также масштабирован на 1 / popart_sigma)
             if self._anchored_phases and phase_train is not None and self.kl_anchor_weight > 0.0:
                 ph_flat = torch.clamp(phase_train.long().reshape(b, -1), 0, 3)
                 active_aphs = [aph for aph in self._anchored_phases if self._anchor_actors.get(aph) is not None]
@@ -530,7 +543,7 @@ class RecurrentSACTrainer:
                         for cp, clp, alp in zip(cur_probs, cur_log_probs, anc_log_probs):
                             kl_ph = kl_ph + (cp.float() * (clp.float() - alp.float())).sum(dim=-1)
                         kl_total = kl_total + torch.where(mask_ph, w_val * kl_ph, 0.0)
-                    actor_loss = actor_loss + kl_total.mean()
+                    actor_loss = actor_loss + (kl_total.mean() / popart_sigma)
 
         self.actor_opt.zero_grad(set_to_none=True)
         if self.scaler.is_enabled():
@@ -566,11 +579,25 @@ class RecurrentSACTrainer:
                 ent_scale = torch.where(idx_ph == aph, sc, ent_scale)
             target_head_ents = base_target_ents * ent_scale.unsqueeze(-1)
 
-        phase_lr_scale = torch.where(idx_ph >= 2, 0.20, 1.0).unsqueeze(-1) if phase_train is not None else 1.0
-        alpha_loss = (phase_lr_scale * step_log_alpha_heads * (head_ents.detach() - target_head_ents)).mean()
+        ent_diff = head_ents.detach() - target_head_ents
+        if phase_train is None:
+            step_alpha_heads = self.log_alpha[1, :len(dims)].exp().view(1, 1, len(dims)).expand_as(head_ents)
+            alpha_loss = (step_alpha_heads * ent_diff).mean()
+        else:
+            # Усредняем ошибку строго внутри каждой фазы (только при >= 30 кадрах = 1.5 сек),
+            # исключая ослабление градиента редких фаз и скачки по коротким обрывкам
+            alpha_loss = torch.tensor(0.0, device=self.device, dtype=torch.float32)
+            for ph_i in (0, 1, 2, 3):
+                mask_p = (idx_ph == ph_i)
+                if int(mask_p.sum().item()) >= 30:
+                    ph_scale = 0.20 if ph_i >= 2 else 1.0
+                    alpha_ph = self.log_alpha[ph_i, :len(dims)].exp().view(1, len(dims))
+                    alpha_loss = alpha_loss + ph_scale * (alpha_ph * ent_diff[mask_p]).mean()
+
         self.alpha_opt.zero_grad(set_to_none=True)
-        alpha_loss.backward()
-        self.alpha_opt.step()
+        if alpha_loss.requires_grad:
+            alpha_loss.backward()
+            self.alpha_opt.step()
         with torch.no_grad():
             max_log_alpha = math.log(0.25)
             ph3_ready = (self._phase_visit_counts.get(3, 0) >= 15) and (self._phase_clear_rates.get(3, 0.0) >= 0.20)
@@ -592,9 +619,19 @@ class RecurrentSACTrainer:
                 else:
                     self._phase_stagnation_steps[ph] = 0
 
-        # 6. Обновляем статистики PopArt после согласованного шага Critic и Actor (инвариантность выхода сохраняется)
-        self.critic.q1_head.update_stats(y_target)
-        self.critic.q2_head.update_stats(y_target)
+        # 6. Обновляем статистики PopArt и синхронно перемасштабируем моменты AdamW выходных голов
+        scale_q1 = self.critic.q1_head.update_stats(y_target)
+        scale_q2 = self.critic.q2_head.update_stats(y_target)
+        with torch.no_grad():
+            for head_mod, sc in ((self.critic.q1_head, scale_q1), (self.critic.q2_head, scale_q2)):
+                if sc > 0.0 and abs(sc - 1.0) > 1e-8:
+                    for param in head_mod.linear.parameters():
+                        st = self.critic_opt.state.get(param)
+                        if st:
+                            if "exp_avg" in st:
+                                st["exp_avg"].mul_(sc)
+                            if "exp_avg_sq" in st:
+                                st["exp_avg_sq"].mul_(sc * sc)
 
         # 7. Мягкое обновление целевых сетей (Polyak averaging)
         self._soft_update(self.encoder, self.target_encoder)

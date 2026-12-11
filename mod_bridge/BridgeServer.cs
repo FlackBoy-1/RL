@@ -135,7 +135,21 @@ namespace CupheadRLBridge
             isTelemetryReply = false;
             string msgType = ExtractString(json, "type");
             if (msgType == "init")
+            {
+                lock (Plugin.StateLock)
+                {
+                    Plugin.State.BestReward = 0f;
+                    Plugin.State.EpisodeReward = 0f;
+                    Plugin.State.AttemptCount = 0;
+                    Plugin.State.PendingBossDamage = 0f;
+                    Plugin.State.PendingMinionDamage = 0f;
+                    Plugin.State.PendingDamageTaken = 0;
+                    Plugin.State.PendingParries = 0;
+                    Plugin.State.PendingPhaseChange = false;
+                    Patch_Timeline_DealDamage.LastTimelineDamage = 0f;
+                }
                 return null;
+            }
 
             if (msgType == "action")
             {
