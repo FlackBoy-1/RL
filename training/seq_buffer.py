@@ -162,14 +162,14 @@ class SequenceReplayBuffer:
                 (i for i, p in enumerate(ph_positions) if float(self._rewards[indices[p]]) > 0.05),
                 min(len(ph_positions) - 1, 45),
             )
-            # Если в первые 3.5 секунды (70 шагов) активного боя потеряно HP (reward <= -6.0) — эпизод бракуем
+            # Если в первые 3.5 секунды (70 шагов) активного боя потеряно HP (reward <= -0.6) — эпизод бракуем
             early_window = ph_positions[combat_rel : combat_rel + 70]
-            if any(float(self._rewards[indices[p]]) <= -6.0 for p in early_window):
+            if any(float(self._rewards[indices[p]]) <= -0.6 for p in early_window):
                 continue
 
-            # Оцениваем длительность в фазе, потерю HP (по штрафам <= -6.0) и нанесённый урон (по положительным наградам)
+            # Оцениваем длительность в фазе, потерю HP (по штрафам <= -0.6) и нанесённый урон (по положительным наградам)
             ph_steps = len(ph_positions)
-            took_hit = any(float(self._rewards[indices[p]]) <= -6.0 for p in ph_positions)
+            took_hit = any(float(self._rewards[indices[p]]) <= -0.6 for p in ph_positions)
             ph_dmg_score = sum(max(0.0, float(self._rewards[indices[p]])) for p in ph_positions)
 
             prev_ema = self._phase_dmg_ema[target_ph]
@@ -179,7 +179,7 @@ class SequenceReplayBuffer:
                 self._phase_dmg_ema[target_ph] = 0.90 * prev_ema + 0.10 * ph_dmg_score
 
             is_clean_survival = (ph_steps >= self.elite_min_steps) and (not took_hit)
-            is_above_avg_dmg = (ph_dmg_score > 0.5) and (ph_dmg_score >= prev_ema)
+            is_above_avg_dmg = (ph_dmg_score > 0.05) and (ph_dmg_score >= prev_ema)
             if not (is_clean_survival or is_above_avg_dmg):
                 continue
 
@@ -330,7 +330,7 @@ class SequenceReplayBuffer:
                 freshness_prob = max(0.15, 1.0 - (age_steps / max(1.0, float(self._size))) * 0.85)
                 if float(self._rng.random()) > freshness_prob:
                     continue
-                if seg_abs_rew > 0.5 or has_terminal:
+                if seg_abs_rew > 0.05 or has_terminal:
                     combat_starts.append(cand)
                 if len(combat_starts) >= batch_size and len(any_starts) >= batch_size:
                     break

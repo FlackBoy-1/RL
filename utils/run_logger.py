@@ -16,7 +16,7 @@ import torch
 class RunLogger:
     """Управляет изолированной директорией прогона и записывает срезы состояния модели."""
 
-    ALPHA_THRESHOLDS = (0.075, 0.06, 0.045, 0.035, 0.025)
+    ALPHA_THRESHOLDS = (0.0075, 0.006, 0.0045, 0.0035, 0.0025)
 
     def __init__(self, base_dir: str | Path = "runs", config_path: str | Path = "config.yaml", resume: bool = False):
         self.base_dir = Path(base_dir)

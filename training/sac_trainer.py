@@ -427,7 +427,7 @@ class RecurrentSACTrainer:
             next_q_denorm, _, next_head_ents = self._compute_expected_q_and_entropy(
                 next_feat, self.target_critic, level_mode=level_mode, use_denorm=True
             )
-            next_q_clamped = torch.clamp(next_q_denorm, -50.0, 150.0)
+            next_q_clamped = torch.clamp(next_q_denorm, -15.0, 25.0)
             ent_bonus_next = (step_alpha_heads * next_head_ents).sum(dim=-1, keepdim=True)
             v_next = next_q_clamped + ent_bonus_next
 
@@ -599,9 +599,9 @@ class RecurrentSACTrainer:
             alpha_loss.backward()
             self.alpha_opt.step()
         with torch.no_grad():
-            max_log_alpha = math.log(0.25)
+            max_log_alpha = math.log(0.025)
             ph3_ready = (self._phase_visit_counts.get(3, 0) >= 15) and (self._phase_clear_rates.get(3, 0.0) >= 0.20)
-            ph3_min = 0.030 if ph3_ready else self.min_alpha_phases[2]
+            ph3_min = 0.0030 if ph3_ready else self.min_alpha_phases[2]
             self.log_alpha[0].clamp_(math.log(self.min_alpha_phases[0]), max_log_alpha)
             self.log_alpha[1].clamp_(math.log(self.min_alpha_phases[0]), max_log_alpha)
             self.log_alpha[2].clamp_(math.log(self.min_alpha_phases[1]), max_log_alpha)
@@ -614,7 +614,7 @@ class RecurrentSACTrainer:
                     if self._phase_stagnation_steps[ph] >= 1000:
                         self._phase_stagnation_steps[ph] = 0
                         cur_a = self.log_alpha[ph].exp()
-                        boosted_a = torch.clamp(cur_a + 0.005, max=0.25)
+                        boosted_a = torch.clamp(cur_a + 0.0005, max=0.025)
                         self.log_alpha[ph].copy_(boosted_a.log())
                 else:
                     self._phase_stagnation_steps[ph] = 0

@@ -246,6 +246,7 @@ def _fetch_run_bundle(
     crt_ema, _, _ = _compute_ema_bands(c_losses, ema_window)
     inv_ema, _, _ = _compute_ema_bands(i_losses, ema_window)
     act_ema, _, _ = _compute_ema_bands(a_losses, ema_window)
+    ent_ema, _, _ = _compute_ema_bands(entropies, ema_window)
 
     a_eps, a1_s, a2_s, a3_s, sig_s = [], [], [], [], []
     btn_eps, b_right, b_left, b_jump, b_up, b_dash, b_ex = [], [], [], [], [], [], []
@@ -301,6 +302,7 @@ def _fetch_run_bundle(
         "inv_losses": i_losses,
         "inv_ema": inv_ema,
         "entropies": entropies,
+        "ent_ema": ent_ema,
         "alpha_eps": a_eps,
         "alpha_1": a1_s,
         "alpha_2": a2_s,
@@ -475,7 +477,7 @@ def _dashboard_process_entry(
             for y_t in ("y_wr", "y_inv", "y_crt", "y_act", "y_alp_sig"):
                 dpg.fit_axis_data(y_t)
             dpg.set_axis_limits("y_dmg", 0, 105)
-            dpg.set_axis_limits("y_alp", 0.0, 0.085)
+            dpg.set_axis_limits("y_alp", 0.0, 0.0085)
 
         # Верхний тулбар: [Сохранить PNG] + [Сбросить зум] + [Сравнить с прогоном]
         run_labels = [it[0] for it in runs_catalog] or ["default"]
@@ -585,8 +587,9 @@ def _dashboard_process_entry(
                             for t_id, lbl, th in [
                                 ("s_act_ema", "[A] Actor EMA", th_gold),
                                 ("s_act_cmp", "[B] Actor EMA", th_cmp_org),
-                                ("s_ent", "[A] Entropy", th_green),
-                                ("s_ent_cmp", "[B] Entropy", th_cmp_pink),
+                                ("s_ent", "Entropy (сырой)", th_raw),
+                                ("s_ent_ema", "[A] Entropy EMA", th_green),
+                                ("s_ent_cmp", "[B] Entropy EMA", th_cmp_pink),
                             ]:
                                 dpg.add_line_series([], [], label=lbl, parent="y_act", tag=t_id)
                                 dpg.bind_item_theme(t_id, th)
@@ -595,7 +598,7 @@ def _dashboard_process_entry(
                         dpg.add_plot_legend(location=dpg.mvPlot_Location_NorthWest)
                         dpg.add_plot_axis(dpg.mvXAxis, label="Попытка", tag="x_alp")
                         with dpg.plot_axis(dpg.mvYAxis, label="Alpha", tag="y_alp"):
-                            dpg.set_axis_limits("y_alp", 0.0, 0.085)
+                            dpg.set_axis_limits("y_alp", 0.0, 0.0085)
                             for t_id, lbl, th in [
                                 ("s_a1", "[A] Alpha Ph1", th_ph1),
                                 ("s_a2", "[A] Alpha Ph2", th_cyan),
@@ -645,7 +648,7 @@ def _dashboard_process_entry(
                 with dpg.group(tag="view_benchmarks", show=False):
                     dpg.add_text("СВОДНЫЕ ИНЖЕНЕРНЫЕ БЕНЧМАРКИ (ДЛЯ КЕЙСА И ОТЧЁТОВ)", color=(100, 220, 255))
                     dpg.add_spacer(height=8)
-                    with dpg.table(header_row=True, borders_innerH=True, borders_outerH=True, borders_innerV=True, borders_outerV=True):
+                    with dpg.table(header_row=True, borders_innerH=True, borders_outerH=True, borders_innerV=True, borders_outerV=True, width=880, tag="bm_table"):
                         dpg.add_table_column(label="Метрика")
                         dpg.add_table_column(label="Текущее значение")
                         dpg.add_table_column(label="Инженерный смысл")
@@ -738,6 +741,12 @@ def _dashboard_process_entry(
             dpg.configure_item(p, width=pw, height=hh)
         dpg.configure_item("plot_btns", width=pw, height=max(320, lh - 55))
         dpg.configure_item("plot_phases", width=pw, height=max(320, lh - 85))
+        dpg.configure_item("bm_table", width=pw)
+
+        max_eye_h = max(270, lh - 105)
+        eye_w = min(pw, int(max_eye_h * 16.0 / 9.0))
+        eye_h = int(eye_w * 9.0 / 16.0)
+        dpg.configure_item("xray_img", width=eye_w, height=eye_h)
 
     dpg.set_viewport_resize_callback(_on_resize)
     dpg.setup_dearpygui()
@@ -848,8 +857,9 @@ def _dashboard_process_entry(
                     dpg.set_value("s_crt_cmp", [xlp, cd["crt_ema"][:mll]])
                     dpg.set_value("s_act_ema", [xlp, md["act_ema"][:mll]])
                     dpg.set_value("s_act_cmp", [xlp, cd["act_ema"][:mll]])
-                    dpg.set_value("s_ent", [xlp, md["entropies"][:mll]])
-                    dpg.set_value("s_ent_cmp", [xlp, cd["entropies"][:mll]])
+                    dpg.set_value("s_ent", [[], []])
+                    dpg.set_value("s_ent_ema", [xlp, md["ent_ema"][:mll]])
+                    dpg.set_value("s_ent_cmp", [xlp, cd["ent_ema"][:mll]])
 
                     mal = min(len(md["alpha_eps"]), len(cd["alpha_eps"]))
                     xap = [float(i + 1) for i in range(mal)]
@@ -897,6 +907,7 @@ def _dashboard_process_entry(
                     dpg.set_value("s_act_ema", [xlp, md["act_ema"]])
                     dpg.set_value("s_act_cmp", [[], []])
                     dpg.set_value("s_ent", [xlp, md["entropies"]])
+                    dpg.set_value("s_ent_ema", [xlp, md["ent_ema"]])
                     dpg.set_value("s_ent_cmp", [[], []])
                     dpg.set_value("s_a1", [xap, md["alpha_1"]])
                     dpg.set_value("s_a2", [xap, md["alpha_2"]])
@@ -958,18 +969,32 @@ def _dashboard_process_entry(
                     )
             elif state["active_view"] == "4. Политика и Alpha" and hc.get("alpha_eps") and (dpg.is_item_hovered("plot_act") or dpg.is_item_hovered("plot_alp")):
                 mx, _ = dpg.get_plot_mouse_pos()
-                aeps = hc["alpha_eps"]
-                idx = min(range(len(aeps)), key=lambda i: abs(aeps[i] - mx))
-                if cc and idx < len(cc.get("alpha_1", [])):
-                    dpg.set_value(
-                        "hover_pa",
-                        f"Срез #{idx + 1} | Alpha Ph1/2/3: [A] {hc['alpha_1'][idx]:.3f}/{hc['alpha_2'][idx]:.3f}/{hc['alpha_3'][idx]:.3f} vs [B] {cc['alpha_1'][idx]:.3f}/{cc['alpha_2'][idx]:.3f}/{cc['alpha_3'][idx]:.3f}",
-                    )
+                if dpg.is_item_hovered("plot_act") and hc.get("loss_episodes"):
+                    leps = hc["loss_episodes"]
+                    l_idx = min(range(len(leps)), key=lambda i: abs(leps[i] - mx))
+                    if cc and l_idx < len(cc.get("ent_ema", [])):
+                        dpg.set_value(
+                            "hover_pa",
+                            f"Поп. #{l_idx + 1} | Entropy EMA: [A] {hc['ent_ema'][l_idx]:.3f} vs [B] {cc['ent_ema'][l_idx]:.3f} | Actor EMA: [A] {hc['act_ema'][l_idx]:.3f} vs [B] {cc['act_ema'][l_idx]:.3f}",
+                        )
+                    else:
+                        dpg.set_value(
+                            "hover_pa",
+                            f"Попытка #{int(leps[l_idx])} | Entropy EMA: {hc['ent_ema'][l_idx]:.3f} (сырой: {hc['entropies'][l_idx]:.3f}) | Actor EMA: {hc['act_ema'][l_idx]:.3f}",
+                        )
                 else:
-                    dpg.set_value(
-                        "hover_pa",
-                        f"Попытка #{int(aeps[idx])} | Alpha Ph1/2/3: {hc['alpha_1'][idx]:.3f} / {hc['alpha_2'][idx]:.3f} / {hc['alpha_3'][idx]:.3f} | Sigma: {hc['popart_sigma'][idx]:.2f}",
-                    )
+                    aeps = hc["alpha_eps"]
+                    idx = min(range(len(aeps)), key=lambda i: abs(aeps[i] - mx))
+                    if cc and idx < len(cc.get("alpha_1", [])):
+                        dpg.set_value(
+                            "hover_pa",
+                            f"Срез #{idx + 1} | Alpha Ph1/2/3: [A] {hc['alpha_1'][idx]:.4f}/{hc['alpha_2'][idx]:.4f}/{hc['alpha_3'][idx]:.4f} vs [B] {cc['alpha_1'][idx]:.4f}/{cc['alpha_2'][idx]:.4f}/{cc['alpha_3'][idx]:.4f}",
+                        )
+                    else:
+                        dpg.set_value(
+                            "hover_pa",
+                            f"Попытка #{int(aeps[idx])} | Alpha Ph1/2/3: {hc['alpha_1'][idx]:.4f} / {hc['alpha_2'][idx]:.4f} / {hc['alpha_3'][idx]:.4f} | Sigma: {hc['popart_sigma'][idx]:.2f}",
+                        )
             elif state["active_view"] == "2. Смерти по фазам" and dpg.is_item_hovered("plot_phases"):
                 mx, _ = dpg.get_plot_mouse_pos()
                 pd = state["phase_deaths"]

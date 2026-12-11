@@ -836,8 +836,8 @@ class AsyncRLRunner:
                     else:
                         self._attn_mm[0] = 0
                     if trunc and not term:
-                        base_timeout_pen = float(self.hot_cfg.get_nested("rewards", "timeout_penalty") or -12.0)
-                        hp_burn_cost = float(self.hot_cfg.get_nested("rewards", "hp_penalties", "lost_3rd") or -8.0)
+                        base_timeout_pen = float(self.hot_cfg.get_nested("rewards", "timeout_penalty") or -2.0)
+                        hp_burn_cost = float(self.hot_cfg.get_nested("rewards", "hp_penalties", "death") or -3.3)
                         rem_hp = max(1, int(tel_step.get("hero_hp", 1)))
                         timeout_pen = base_timeout_pen - abs(hp_burn_cost) * rem_hp
                         reward += timeout_pen
@@ -1050,7 +1050,7 @@ class AsyncRLRunner:
                     print(
                         f"   [Diag] Буфер: {int(ram_st['size']):,} | Upd: {int(lm.get('update_steps', 0)):,} | "
                         f"Возраст: ~{int(lm.get('avg_age_steps', 0)):,} | Боевых: {lm.get('combat_share_pct', 0.0):.0f}% | "
-                        f"Alpha(Ph1/2/3): {a1:.3f}/{a2:.3f}/{a3:.3f} | Clear(Ph1/2/3): {pcr[1]*100:.0f}%/{pcr[2]*100:.0f}%/{pcr[3]*100:.0f}% | "
+                        f"Alpha(Ph1/2/3): {a1:.4f}/{a2:.4f}/{a3:.4f} | Clear(Ph1/2/3): {pcr[1]*100:.0f}%/{pcr[2]*100:.0f}%/{pcr[3]*100:.0f}% | "
                         f"Anchor: {anc[1]}/{anc[2]}/{anc[3]} | MeanRew: {lm.get('batch_mean_rew', 0.0):+.3f}"
                     )
 
@@ -1137,8 +1137,8 @@ def _run_dry_test() -> None:
 
     runner.run_train(max_episodes=2)
     srv_loop.call_soon_threadsafe(srv_loop.stop)
-    assert Path("checkpoints/latest.pt").exists(), "Не сохранён checkpoints/latest.pt"
-    assert Path("metrics.db").exists(), "Не создана база metrics.db"
+    assert (runner.run_logger.checkpoints_dir / "latest.pt").exists(), "Не сохранён latest.pt"
+    assert runner.run_logger.db_path.exists(), "Не создана база metrics.db"
     print("ИНТЕГРАЦИОННЫЙ ТЕСТ ПРОЙДЕН УСПЕШНО!")
 
 

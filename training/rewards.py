@@ -32,27 +32,27 @@ class RewardCalculator:
                 raw = yaml.safe_load(f) or {}
 
         rw = raw.get("rewards", {})
-        self.boss_dmg_scale: float = float(rw.get("boss_damage_scale", 0.05))
-        self.minion_dmg_base: float = float(rw.get("minion_damage_scale", 0.012))
+        self.boss_dmg_scale: float = float(rw.get("boss_damage_scale", 0.01))
+        self.minion_dmg_base: float = float(rw.get("minion_damage_scale", 0.001))
         self.minion_decay: float = float(rw.get("minion_decay", 0.85))
-        self.phase_bonus: float = float(rw.get("phase_transition_bonus", 8.0))
+        self.phase_bonus: float = float(rw.get("phase_transition_bonus", 0.8))
         pt_bonuses = rw.get("phase_transition_bonuses", {})
-        self.phase_bonus_hp3: float = float(pt_bonuses.get("hp3", 10.0))
-        self.phase_bonus_hp2: float = float(pt_bonuses.get("hp2", 6.0))
-        self.phase_bonus_hp1: float = float(pt_bonuses.get("hp1", 3.0))
-        self.parry_bonus: float = float(rw.get("parry_bonus", 2.0))
-        self.win_bonus: float = float(rw.get("win_bonus", 50.0))
+        self.phase_bonus_hp3: float = float(pt_bonuses.get("hp3", 0.8))
+        self.phase_bonus_hp2: float = float(pt_bonuses.get("hp2", 0.6))
+        self.phase_bonus_hp1: float = float(pt_bonuses.get("hp1", 0.4))
+        self.parry_bonus: float = float(rw.get("parry_bonus", 0.2))
+        self.win_bonus: float = float(rw.get("win_bonus", 5.0))
 
         hp_pen = rw.get("hp_penalties", {})
-        self.pen_hp3: float = float(hp_pen.get("lost_3rd", -8.0))
-        self.pen_hp2: float = float(hp_pen.get("lost_2nd", -12.0))
-        self.pen_death: float = float(hp_pen.get("death", -30.0))
+        self.pen_hp3: float = float(hp_pen.get("lost_3rd", -1.2))
+        self.pen_hp2: float = float(hp_pen.get("lost_2nd", -2.5))
+        self.pen_death: float = float(hp_pen.get("death", -3.3))
 
         self.survival_bonus: float = float(rw.get("survival_bonus", 0.0))
-        self.anti_afk_max_penalty: float = float(rw.get("anti_afk_max_penalty", -5.0))
+        self.anti_afk_max_penalty: float = float(rw.get("anti_afk_max_penalty", -0.8))
         tp = rw.get("time_penalty", {})
         self.time_pen_threshold: float = float(tp.get("winrate_threshold", 0.50))
-        self.time_pen_value: float = float(tp.get("penalty_per_step", -0.01))
+        self.time_pen_value: float = float(tp.get("penalty_per_step", 0.0))
 
     def reset(self) -> None:
         """Сброс счётчиков в начале нового эпизода."""
@@ -117,8 +117,10 @@ class RewardCalculator:
                         self._death_penalized = True
         self._prev_hp = max(0, cur_hp)
 
-        # 4. Дифференцированный бонус за переход фазы от оставшегося HP (+10 / +6 / +3)
-        if telemetry.get("phase_change", False):
+        # 4. Дифференцированный бонус за переход фазы от оставшегося HP (+0.8 / +0.6 / +0.4)
+        # и заморозка таймера анти-АФК на +3.5с (на время неуязвимой анимации выхода следующей фазы)
+        if is_phase_change:
+            self._last_damage_timer = max(self._last_damage_timer, cur_timer + 3.5)
             if self._prev_hp >= 3:
                 reward += self.phase_bonus_hp3
             elif self._prev_hp == 2:
@@ -126,7 +128,7 @@ class RewardCalculator:
             else:
                 reward += self.phase_bonus_hp1
 
-        # 5. Бонус за успешное парирование (+2.0)
+        # 5. Бонус за успешное парирование (+0.20)
         parries = int(telemetry.get("parries", 0))
         if parries > 0:
             reward += parries * self.parry_bonus
@@ -142,10 +144,10 @@ class RewardCalculator:
                 reward += self.pen_death
                 self._death_penalized = True
         else:
-            # 7. Анти-АФК штраф с защитным потолком (-5.0 макс. за бой) для стабильности PopArt
-            if cur_timer >= 4.5 and (cur_timer - self._last_damage_timer) >= 20.0:
+            # 7. Анти-АФК штраф: срабатывает через 4.5с без урона (блокирует заход за спину босса)
+            if cur_timer >= 4.5 and (cur_timer - self._last_damage_timer) >= 4.5:
                 if self._anti_afk_penalty_acc > self.anti_afk_max_penalty:
-                    step_pen = max(-0.025, self.anti_afk_max_penalty - self._anti_afk_penalty_acc)
+                    step_pen = max(-0.005, self.anti_afk_max_penalty - self._anti_afk_penalty_acc)
                     reward += step_pen
                     self._anti_afk_penalty_acc += step_pen
             if 4.5 <= cur_timer <= 75.0:
@@ -167,14 +169,14 @@ if __name__ == "__main__":
     r_idle = rc.compute({"hero_hp": 3, "boss_damage": 0.0})
     assert r_idle == 0.0, f"При winrate < 50% штраф за время должен быть 0, получено {r_idle}"
 
-    # 2. Урон по боссу (20 HP) + парирование (1) + переход фазы
+    # 2. Урон по боссу (8 HP) + парирование (1) + переход фазы
     r_combat = rc.compute({
         "hero_hp": 3,
-        "boss_damage": 20.0,
+        "boss_damage": 8.0,
         "parries": 1,
         "phase_change": True,
     })
-    expected = 20.0 * rc.boss_dmg_scale + rc.parry_bonus + rc.phase_bonus_hp3
+    expected = 8.0 * rc.boss_dmg_scale + rc.parry_bonus + rc.phase_bonus_hp3
     assert abs(r_combat - expected) < 1e-6, f"Ожидалось {expected}, получено {r_combat}"
 
     # 3. Прогрессивный штраф за потерю HP: 3 -> 2 (-3.0), 2 -> 1 (-5.0)
