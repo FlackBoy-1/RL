@@ -137,7 +137,7 @@ class SequenceReplayBuffer:
                     ep_indices = self._cur_ep_indices
                     last_hit_pos = 0
                     for pos, b_idx in enumerate(ep_indices):
-                        if float(self._rewards[b_idx]) > 0.05:
+                        if float(self._rewards[b_idx]) > 0.005:
                             last_hit_pos = pos
                     mute_start = min(len(ep_indices), last_hit_pos + 50)
                     mute_end = max(mute_start, len(ep_indices) - 50)

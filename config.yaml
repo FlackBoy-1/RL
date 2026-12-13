@@ -30,17 +30,17 @@ rewards:
   phase_transition_bonus: 0.8
   phase_transition_bonuses:
     hp3: 0.8
-    hp2: 0.6
-    hp1: 0.4
+    hp2: 0.8
+    hp1: 0.8
   parry_bonus: 0.2
   win_bonus: 5.0
   timeout_penalty: -2.0
   survival_bonus: 0.0
   anti_afk_max_penalty: -0.8
   hp_penalties:
-    lost_3rd: -1.2
-    lost_2nd: -2.5
-    death: -3.3
+    lost_3rd: -0.9
+    lost_2nd: -0.9
+    death: -0.9
   time_penalty:
     winrate_threshold: 0.5
     penalty_per_step: 0.0
@@ -54,16 +54,17 @@ training:
   n_step: 12
   tau: 0.005
   init_alpha: 0.0045
-  target_entropy_ratio: 0.18
+  init_alpha_new_phases: 0.0085
+  target_entropy_ratio: 0.24
   min_alpha_phases:
   - 0.0022
   - 0.0032
   - 0.0042
   q_actor_weight: 1.0
   kl_anchor_weight: 0.04
-  kl_anchor_threshold: 0.8
+  kl_anchor_threshold: 0.6
   lr_decay_start_upd: 12000
-  lr_decay_factor: 0.6
+  lr_decay_factor: 1.0
   batch_size: 11
   seq_len: 42
   burn_in_steps: 10
@@ -71,7 +72,7 @@ training:
   popart_beta: 1e-4
   grad_clip: 1.0
   update_freq: 1
-  warmup_steps: 2000
+  warmup_steps: 3500
   resume_warmup_steps: 1500
 actions:
   ground_boss_head:

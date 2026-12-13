@@ -249,7 +249,16 @@ def _fetch_run_bundle(
     ent_ema, _, _ = _compute_ema_bands(entropies, ema_window)
 
     a_eps, a1_s, a2_s, a3_s, sig_s = [], [], [], [], []
-    btn_eps, b_right, b_left, b_jump, b_up, b_dash, b_ex = [], [], [], [], [], [], []
+    btn_by_scope: dict[str, dict[str, list[float]]] = {
+        sc: {"eps": [], "right": [], "left": [], "jump": [], "up": [], "dash": [], "ex": []}
+        for sc in ("all", "ph1", "ph2", "ph3")
+    }
+    scope_key_map = {
+        "all": "policy_distribution",
+        "ph1": "policy_distribution_ph1",
+        "ph2": "policy_distribution_ph2",
+        "ph3": "policy_distribution_ph3",
+    }
     for rec in audit_reader.records:
         ep_k = float(rec.get("episode", 0))
         aph = rec.get("alpha_phases", [])
@@ -259,20 +268,22 @@ def _fetch_run_bundle(
             a2_s.append(float(aph[1]))
             a3_s.append(float(aph[2]))
             sig_s.append(float(rec.get("popart_sigma", 1.0)))
-        pol = rec.get("policy_distribution")
-        if isinstance(pol, dict):
-            h_m = pol.get("horiz", {}).get("mean", [0.0, 0.0, 0.0])
-            v_m = pol.get("vert", {}).get("mean", [0.0, 0.0, 0.0])
-            j_m = pol.get("jump", {}).get("mean", [0.0, 0.0])
-            s_m = pol.get("spec", {}).get("mean", [0.0, 0.0, 0.0, 0.0])
-            btn_eps.append(ep_k)
-            b_left.append((float(h_m[1]) if len(h_m) > 1 else 0.0) * 100.0)
-            b_right.append((float(h_m[2]) if len(h_m) > 2 else 0.0) * 100.0)
-            b_up.append((float(v_m[1]) if len(v_m) > 1 else 0.0) * 100.0)
-            b_jump.append((float(j_m[1]) if len(j_m) > 1 else 0.0) * 100.0)
-            b_dash.append((float(s_m[1]) if len(s_m) > 1 else 0.0) * 100.0)
-            ex_idx = 3 if len(s_m) >= 4 else (2 if len(s_m) == 3 else -1)
-            b_ex.append((float(s_m[ex_idx]) if ex_idx >= 0 else 0.0) * 100.0)
+        for sc_name, rec_key in scope_key_map.items():
+            pol = rec.get(rec_key)
+            if isinstance(pol, dict) and pol:
+                h_m = pol.get("horiz", {}).get("mean", [0.0, 0.0, 0.0])
+                v_m = pol.get("vert", {}).get("mean", [0.0, 0.0, 0.0])
+                j_m = pol.get("jump", {}).get("mean", [0.0, 0.0])
+                s_m = pol.get("spec", {}).get("mean", [0.0, 0.0, 0.0, 0.0])
+                bucket = btn_by_scope[sc_name]
+                bucket["eps"].append(ep_k)
+                bucket["left"].append((float(h_m[1]) if len(h_m) > 1 else 0.0) * 100.0)
+                bucket["right"].append((float(h_m[2]) if len(h_m) > 2 else 0.0) * 100.0)
+                bucket["up"].append((float(v_m[1]) if len(v_m) > 1 else 0.0) * 100.0)
+                bucket["jump"].append((float(j_m[1]) if len(j_m) > 1 else 0.0) * 100.0)
+                bucket["dash"].append((float(s_m[1]) if len(s_m) > 1 else 0.0) * 100.0)
+                ex_idx = 3 if len(s_m) >= 4 else (2 if len(s_m) == 3 else -1)
+                bucket["ex"].append((float(s_m[ex_idx]) if ex_idx >= 0 else 0.0) * 100.0)
 
     phase_deaths = {1: 0, 2: 0, 3: 0}
     for ph, cnt in phase_rows:
@@ -308,22 +319,23 @@ def _fetch_run_bundle(
         "alpha_2": a2_s,
         "alpha_3": a3_s,
         "popart_sigma": sig_s,
-        "btn_eps": btn_eps,
-        "btn_right": b_right,
-        "btn_left": b_left,
-        "btn_jump": b_jump,
-        "btn_up": b_up,
-        "btn_dash": b_dash,
-        "btn_ex": b_ex,
+        "btn_by_scope": btn_by_scope,
         "phase_deaths": phase_deaths,
         "best_dmg": float(best_dmg_row[0]) if (best_dmg_row and best_dmg_row[0] is not None) else max(damages),
         "first_kill_steps": int(first_kill_row[0]) if (first_kill_row and first_kill_row[0] is not None) else None,
     }
 
 
-def _render_xray_rgba(rgb_frame: np.ndarray, attn_18x32: Optional[np.ndarray], view_mode: str) -> np.ndarray:
-    """Строит RGBA float32 текстуру (144, 256, 4) в палитре COLORMAP_JET с подавлением фонового шума."""
-    h, w = 144, 256
+def _render_xray_rgba(
+    rgb_frame: np.ndarray,
+    attn_18x32: Optional[np.ndarray],
+    view_mode: str,
+    hd_mode: bool = False,
+) -> np.ndarray:
+    """Строит RGBA float32 текстуру (432, 768, 4) в честном 256x144 (nearest) или HD-сглаженном 768x432 режиме."""
+    out_w, out_h = 768, 432
+    interp = cv2.INTER_CUBIC if hd_mode else cv2.INTER_NEAREST
+    base_rgb = cv2.resize(rgb_frame, (out_w, out_h), interpolation=interp)
     if attn_18x32 is not None and view_mode != "Только кадр":
         attn_f = np.nan_to_num(attn_18x32.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         lo = float(np.percentile(attn_f, 10))
@@ -332,15 +344,16 @@ def _render_xray_rgba(rgb_frame: np.ndarray, attn_18x32: Optional[np.ndarray], v
             attn_norm = np.power(np.clip((attn_f - lo) / (hi - lo), 0.0, 1.0), 1.35)
         else:
             attn_norm = np.zeros_like(attn_f, dtype=np.float32)
-        attn_up = cv2.resize(attn_norm, (w, h), interpolation=cv2.INTER_CUBIC)
+        attn_up = cv2.resize(attn_norm, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
         heat_u8 = np.clip(attn_up * 255.0, 0, 255).astype(np.uint8)
         heat_rgb = cv2.cvtColor(cv2.applyColorMap(heat_u8, cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
-        vis_rgb = heat_rgb if view_mode == "Только карта внимания" else cv2.addWeighted(rgb_frame, 0.62, heat_rgb, 0.38, 0.0)
+        vis_rgb = heat_rgb if view_mode == "Только карта внимания" else cv2.addWeighted(base_rgb, 0.62, heat_rgb, 0.38, 0.0)
     else:
-        vis_rgb = rgb_frame
-    rgba = np.ones((h, w, 4), dtype=np.float32)
+        vis_rgb = base_rgb
+    rgba = np.ones((out_h, out_w, 4), dtype=np.float32)
     rgba[:, :, :3] = vis_rgb.astype(np.float32) * (1.0 / 255.0)
     return rgba
+
 def _dashboard_process_entry(
     db_path_str: str, config_path_str: str, shm_name: str, stop_event: Optional[Any] = None
 ) -> None:
@@ -355,7 +368,9 @@ def _dashboard_process_entry(
 
     state: dict[str, Any] = {
         "active_view": "1. Прогресс и Фазы",
+        "btn_scope": "Общее (весь батч)",
         "eye_layer": "Кадр + Внимание (Attention)",
+        "eye_hd": False,
         "ema_window": 15,
         "selected_run_lbl": initial_label,
         "compare_enabled": False,
@@ -399,10 +414,11 @@ def _dashboard_process_entry(
     th_cmp_lav = _th((225, 125, 255, 225), 2.0)
 
     w, h = 256, 144
-    init_tex = np.zeros((h, w, 4), dtype=np.float32)
+    tex_w, tex_h = 768, 432
+    init_tex = np.zeros((tex_h, tex_w, 4), dtype=np.float32)
     init_tex[:, :, 3] = 1.0
     with dpg.texture_registry():
-        dpg.add_raw_texture(width=w, height=h, default_value=init_tex.ravel(), format=dpg.mvFormat_Float_rgba, tag="xray_tex")
+        dpg.add_raw_texture(width=tex_w, height=tex_h, default_value=init_tex.ravel(), format=dpg.mvFormat_Float_rgba, tag="xray_tex")
 
     def _on_save_png() -> None:
         out_dir = Path(state["cur_db_dir"])
@@ -619,8 +635,16 @@ def _dashboard_process_entry(
 
                 # Вкладка 5: Управление (Кнопки)
                 with dpg.group(tag="view_btns", show=False):
-                    dpg.add_text("РАСПРЕДЕЛЕНИЕ КНОПОК УПРАВЛЕНИЯ ИЗ AUDIT-СРЕЗОВ (%)", color=(140, 220, 255))
-                    with dpg.plot(label="Вероятности действий (%)", height=540, width=880, tag="plot_btns", crosshairs=True):
+                    with dpg.group(horizontal=True):
+                        dpg.add_text("РАСПРЕДЕЛЕНИЕ КНОПОК (%):", color=(140, 220, 255))
+                        dpg.add_spacer(width=10)
+                        dpg.add_radio_button(
+                            items=["Общее (весь батч)", "Фаза 1", "Фаза 2", "Фаза 3"],
+                            default_value="Общее (весь батч)",
+                            horizontal=True,
+                            callback=lambda s, a: state.update({"btn_scope": a, "force_refresh": True}),
+                        )
+                    with dpg.plot(label="Вероятности действий (%)", height=530, width=880, tag="plot_btns", crosshairs=True):
                         dpg.add_plot_legend(location=dpg.mvPlot_Location_NorthWest)
                         dpg.add_plot_axis(dpg.mvXAxis, label="Попытка", tag="x_btns")
                         with dpg.plot_axis(dpg.mvYAxis, label="Вероятность %", tag="y_btns"):
@@ -728,6 +752,13 @@ def _dashboard_process_entry(
                             items=["Кадр + Внимание (Attention)", "Только кадр", "Только карта внимания"],
                             default_value="Кадр + Внимание (Attention)",
                             callback=lambda s, a: state.__setitem__("eye_layer", a),
+                        )
+                        dpg.add_spacer(height=6)
+                        dpg.add_text("Режим разрешения:", color=(100, 220, 255))
+                        dpg.add_radio_button(
+                            items=["Честный вход (256x144)", "HD-сглаженный (768x432)"],
+                            default_value="Честный вход (256x144)",
+                            callback=lambda s, a: state.__setitem__("eye_hd", a == "HD-сглаженный (768x432)"),
                         )
     def _on_resize() -> None:
         vw = max(940, dpg.get_viewport_client_width())
@@ -872,12 +903,16 @@ def _dashboard_process_entry(
                     dpg.set_value("s_sig", [xap, md["popart_sigma"][:mal]])
                     dpg.set_value("s_sig_cmp", [xap, cd["popart_sigma"][:mal]])
 
-                    mbl = min(len(md["btn_eps"]), len(cd["btn_eps"]))
+                    sc_map = {"Общее (весь батч)": "all", "Фаза 1": "ph1", "Фаза 2": "ph2", "Фаза 3": "ph3"}
+                    sc_key = sc_map.get(state["btn_scope"], "all")
+                    m_b = md["btn_by_scope"][sc_key]
+                    c_b = cd["btn_by_scope"][sc_key]
+                    mbl = min(len(m_b["eps"]), len(c_b["eps"]))
                     xbp = [float(i + 1) for i in range(mbl)]
-                    dpg.set_value("s_b_right", [xbp, md["btn_right"][:mbl]])
-                    dpg.set_value("s_b_jump", [xbp, md["btn_jump"][:mbl]])
-                    dpg.set_value("s_b_r_cmp", [xbp, cd["btn_right"][:mbl]])
-                    dpg.set_value("s_b_j_cmp", [xbp, cd["btn_jump"][:mbl]])
+                    dpg.set_value("s_b_right", [xbp, m_b["right"][:mbl]])
+                    dpg.set_value("s_b_jump", [xbp, m_b["jump"][:mbl]])
+                    dpg.set_value("s_b_r_cmp", [xbp, c_b["right"][:mbl]])
+                    dpg.set_value("s_b_j_cmp", [xbp, c_b["jump"][:mbl]])
                     for hid_b in ("s_b_left", "s_b_up", "s_b_dash", "s_b_ex"):
                         dpg.set_value(hid_b, [[], []])
                     dpg.set_value(
@@ -885,7 +920,10 @@ def _dashboard_process_entry(
                         f"Режим сравнения [A] vs [B] (обрезка по {ml} поп. — наведите курсор на любой график)",
                     )
                 else:
-                    xp, xlp, xap, xbp = md["episodes"], md["loss_episodes"], md["alpha_eps"], md["btn_eps"]
+                    sc_map = {"Общее (весь батч)": "all", "Фаза 1": "ph1", "Фаза 2": "ph2", "Фаза 3": "ph3"}
+                    sc_key = sc_map.get(state["btn_scope"], "all")
+                    m_b = md["btn_by_scope"][sc_key]
+                    xp, xlp, xap, xbp = md["episodes"], md["loss_episodes"], md["alpha_eps"], m_b["eps"]
                     dpg.set_value("s_dmg", [xp, md["damages"]])
                     dpg.set_value("s_dmg_up", [xp, md["dmg_up"]])
                     dpg.set_value("s_dmg_lo", [xp, md["dmg_lo"]])
@@ -918,12 +956,12 @@ def _dashboard_process_entry(
                     dpg.set_value("s_sig", [xap, md["popart_sigma"]])
                     dpg.set_value("s_sig_cmp", [[], []])
                     dpg.set_value("top_status_msg", "")
-                    dpg.set_value("s_b_right", [xbp, md["btn_right"]])
-                    dpg.set_value("s_b_left", [xbp, md["btn_left"]])
-                    dpg.set_value("s_b_jump", [xbp, md["btn_jump"]])
-                    dpg.set_value("s_b_up", [xbp, md["btn_up"]])
-                    dpg.set_value("s_b_dash", [xbp, md["btn_dash"]])
-                    dpg.set_value("s_b_ex", [xbp, md["btn_ex"]])
+                    dpg.set_value("s_b_right", [xbp, m_b["right"]])
+                    dpg.set_value("s_b_left", [xbp, m_b["left"]])
+                    dpg.set_value("s_b_jump", [xbp, m_b["jump"]])
+                    dpg.set_value("s_b_up", [xbp, m_b["up"]])
+                    dpg.set_value("s_b_dash", [xbp, m_b["dash"]])
+                    dpg.set_value("s_b_ex", [xbp, m_b["ex"]])
                     dpg.set_value("s_b_r_cmp", [[], []])
                     dpg.set_value("s_b_j_cmp", [[], []])
 
@@ -1005,11 +1043,18 @@ def _dashboard_process_entry(
                     dpg.set_value("phase_hover_info", f"Фаза {hp_idx}: {cnt} смертей ({(cnt / max(1, tot_d)) * 100.0:.1f}% от {tot_d})")
 
             now = time.perf_counter()
-            if state["active_view"] == "6. Глаза нейросети (1x/F8)" and (now - last_eye_t >= 0.10):
+            eyes_open = (state["active_view"] == "6. Глаза нейросети (1x/F8)")
+            if not eyes_open and attn_mm is not None:
+                try:
+                    attn_mm[1] = 0
+                except Exception:
+                    pass
+            if eyes_open and (now - last_eye_t >= 0.048):
                 last_eye_t = now
                 try:
                     if attn_mm is None:
-                        attn_mm = mmap.mmap(-1, 1 + 18 * 32 * 4, "CupheadRL_AttnMem")
+                        attn_mm = mmap.mmap(-1, 2 + 18 * 32 * 4, "CupheadRL_AttnMem")
+                    attn_mm[1] = 1
                     if attn_mm[0] != 1:
                         dpg.set_value("eyes_status", "Пауза потока: нажмите F8 в окне Cuphead (включить 1.0x).")
                     else:
@@ -1017,9 +1062,11 @@ def _dashboard_process_entry(
                             frame_mm = mmap.mmap(-1, 8 + w * h * 3, shm_name)
                         fid = struct.unpack("<i", frame_mm[:4])[0]
                         raw = np.frombuffer(frame_mm[8 : 8 + w * h * 3], dtype=np.uint8).copy().reshape((h, w, 3))
-                        attn_arr = np.frombuffer(attn_mm[1 : 1 + 18 * 32 * 4], dtype=np.float32).copy().reshape((18, 32))
-                        dpg.set_value("xray_tex", _render_xray_rgba(np.flipud(raw), attn_arr, state["eye_layer"]).ravel())
-                        dpg.set_value("eyes_status", f"LIVE 1.0x (10 FPS) | Кадр #{fid} | Слой: {state['eye_layer']}")
+                        attn_arr = np.frombuffer(attn_mm[2 : 2 + 18 * 32 * 4], dtype=np.float32).copy().reshape((18, 32))
+                        hd_on = bool(state["eye_hd"])
+                        dpg.set_value("xray_tex", _render_xray_rgba(np.flipud(raw), attn_arr, state["eye_layer"], hd_mode=hd_on).ravel())
+                        mode_lbl = "HD 768x432" if hd_on else "Честный 256x144"
+                        dpg.set_value("eyes_status", f"LIVE 1.0x (20 Hz) | Кадр #{fid} | {mode_lbl} | {state['eye_layer']}")
                 except Exception:
                     for m in (frame_mm, attn_mm):
                         if m is not None:

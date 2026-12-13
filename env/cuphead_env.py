@@ -247,7 +247,9 @@ class CupheadEnv(gym.Env):
         attempt_changed = (not self.mock_mode) and (int(tel.get("attempt_id", self._start_attempt_id)) != self._start_attempt_id)
         terminated = bool(tel.get("episode_done", False)) or manual_exit or attempt_changed
         won = bool(tel.get("episode_won", False)) and not manual_exit
-        truncated = (not terminated) and (self._step_count >= self.max_episode_steps)
+        cur_ep_timer = float(tel.get("timer", tel.get("episode_timer", 0.0)))
+        stagnant_trunc = (not self.mock_mode) and self.rewards.is_stagnant(cur_ep_timer, timeout_sec=18.0)
+        truncated = (not terminated) and ((self._step_count >= self.max_episode_steps) or stagnant_trunc)
 
         if terminated:
             self.rewards.record_episode_result(won)
@@ -266,6 +268,7 @@ class CupheadEnv(gym.Env):
             "level_mode": self._current_level_mode,
             "episode_won": won,
             "manual_exit": manual_exit,
+            "truncated": bool(truncated),
             "winrate": self.rewards.winrate,
             "episode_reward": self.rewards.episode_reward,
             "boss_hp_percent": float(tel.get("boss_hp_percent", 0.0)),

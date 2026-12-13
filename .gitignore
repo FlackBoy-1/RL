@@ -41,3 +41,5 @@ Thumbs.db
 # Кэши пакетов
 pip_cache/
 cache/
+
+litellm_config.yaml

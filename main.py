@@ -432,9 +432,10 @@ class AsyncRLRunner:
         self._current_level_mode = "Level"
         self._batch_scale = 1.0
         self._last_learner_metrics: dict[str, float] = {}
-        # Буфер Shared Memory для тепловой карты внимания (1 байт active + 18*32 float32 = 2305 байт)
-        self._attn_mm = mmap.mmap(-1, 1 + 18 * 32 * 4, "CupheadRL_AttnMem")
+        # Буфер Shared Memory для тепловой карты внимания (1 байт active + 1 байт tab_open + 18*32 float32 = 2306 байт)
+        self._attn_mm = mmap.mmap(-1, 2 + 18 * 32 * 4, "CupheadRL_AttnMem")
         self._attn_mm[0] = 0
+        self._attn_mm[1] = 0
 
     def _get_phase_clear_rates(self) -> dict[int, float]:
         return {
@@ -715,6 +716,8 @@ class AsyncRLRunner:
 
                 self._current_level_mode = info.get("level_mode", "Level")
                 cur_active_phase = 1
+                pending_phase_target: Optional[int] = None
+                pending_phase_steps_left: int = 0
                 phase_hp_start: dict[int, int] = {1: 3}
                 phase_hp_end: dict[int, int] = {}
                 warmup_ready = len(self.buffer) >= warmup_steps
@@ -792,7 +795,8 @@ class AsyncRLRunner:
                             action = actions_t.squeeze(0).tolist()
                         if (not self._resumed_from_ckpt) and ep <= 2:
                             action = [0, 0, 0, 0]
-                        attn_map = attn_t.squeeze(0).squeeze(0).numpy() if (ep_steps % 2 == 0) else None
+                        eye_tab_active = (self._attn_mm[1] == 1)
+                        attn_map = attn_t.squeeze(0).squeeze(0).numpy() if eye_tab_active else None
                     recent_gpu_ms.append((time.perf_counter() - t0_gpu) * 1000.0)
 
                     # 2. Замер чистого времени шага Unity + C#-моста + iGPU
@@ -830,14 +834,14 @@ class AsyncRLRunner:
                             recent_ig_steps.append((cur_t, time.perf_counter()))
                     actual_spd = float(tel_step.get("actual_time_scale", last_applied_ts))
                     if actual_spd <= 1.15:
+                        self._attn_mm[0] = 1
                         if attn_map is not None:
-                            self._attn_mm[0] = 1
-                            self._attn_mm[1:] = np.ascontiguousarray(attn_map, dtype=np.float32).tobytes()
+                            self._attn_mm[2:] = np.ascontiguousarray(attn_map, dtype=np.float32).tobytes()
                     else:
                         self._attn_mm[0] = 0
                     if trunc and not term:
                         base_timeout_pen = float(self.hot_cfg.get_nested("rewards", "timeout_penalty") or -2.0)
-                        hp_burn_cost = float(self.hot_cfg.get_nested("rewards", "hp_penalties", "death") or -3.3)
+                        hp_burn_cost = float(self.hot_cfg.get_nested("rewards", "hp_penalties", "death") or -0.9)
                         rem_hp = max(1, int(tel_step.get("hero_hp", 1)))
                         timeout_pen = base_timeout_pen - abs(hp_burn_cost) * rem_hp
                         reward += timeout_pen
@@ -858,22 +862,34 @@ class AsyncRLRunner:
                     if cur_rgb is None:
                         cur_rgb = np.transpose(obs["frames"][-3:], (1, 2, 0))
                     recorded_action = step_info.get("applied_action", action)
-                    cur_phase_id = max(1, min(3, int(tel_step.get("phase", 1))))
+                    raw_phase_id = max(1, min(3, int(tel_step.get("phase", 1))))
                     step_hero_hp = max(0, int(tel_step.get("hero_hp", 3)))
-                    if cur_phase_id != cur_active_phase:
-                        phase_hp_end[cur_active_phase] = step_hero_hp
-                        cur_active_phase = cur_phase_id
-                        phase_hp_start[cur_active_phase] = step_hero_hp
-                        is_explore_boost = self._roll_phase_explore(cur_active_phase, len(self.buffer) >= warmup_steps)
-                        if is_explore_boost and cur_active_phase not in explore_phases_in_ep:
-                            explore_phases_in_ep.append(cur_active_phase)
+                    # Задержка переключения эффективной фазы на 10 шагов (0.5 с на 20 Hz), пока долетают снаряды прошлой фазы
+                    if raw_phase_id != cur_active_phase:
+                        if pending_phase_target != raw_phase_id:
+                            pending_phase_target = raw_phase_id
+                            pending_phase_steps_left = 10
+                        else:
+                            pending_phase_steps_left -= 1
+                        if pending_phase_steps_left <= 0 or done:
+                            phase_hp_end[cur_active_phase] = step_hero_hp
+                            cur_active_phase = raw_phase_id
+                            phase_hp_start[cur_active_phase] = step_hero_hp
+                            pending_phase_target = None
+                            pending_phase_steps_left = 0
+                            is_explore_boost = self._roll_phase_explore(cur_active_phase, len(self.buffer) >= warmup_steps)
+                            if is_explore_boost and cur_active_phase not in explore_phases_in_ep:
+                                explore_phases_in_ep.append(cur_active_phase)
+                    else:
+                        pending_phase_target = None
+                        pending_phase_steps_left = 0
                     self.buffer.add(
                         latest_rgb=cur_rgb,
                         hud=obs["hud"],
                         action=recorded_action,
                         reward=reward,
                         done=done,
-                        phase_id=cur_phase_id,
+                        phase_id=cur_active_phase,
                         truncated=bool(trunc and not term),
                     )
                     self._last_actor_step_t = time.monotonic()
@@ -944,12 +960,17 @@ class AsyncRLRunner:
                     2: phase_reached >= 3 or won,
                     3: bool(won),
                 }
+                no_hit_tags: list[str] = []
+                last_phase_no_hit: dict[int, bool] = {}
                 for p_id in range(1, phase_reached + 1):
                     p_ok = ph_ok_map[p_id]
                     self._phase_clear_hist[p_id].append(1 if p_ok else 0)
                     hp_in = phase_hp_start.get(p_id, 3)
                     hp_out = phase_hp_end.get(p_id, hero_hp_end)
                     is_no_hit_ph = p_ok and (hp_out >= hp_in) and (hp_out > 0)
+                    last_phase_no_hit[p_id] = bool(is_no_hit_ph)
+                    if p_ok and self.trainer._phase_anchor_tiers.get(p_id) in ("Refined", "Pro"):
+                        no_hit_tags.append(f"[NO-HIT:Ph{p_id}]" if is_no_hit_ph else f"[HIT:Ph{p_id}]")
                     if is_no_hit_ph:
                         self._phase_no_hit_streaks[p_id] += 1
                     elif p_id not in explore_phases_in_ep:
@@ -961,7 +982,10 @@ class AsyncRLRunner:
                     phase_clear_rates,
                     visit_counts=phase_visit_counts,
                     no_hit_streaks=self._phase_no_hit_streaks,
+                    last_phase_no_hit=last_phase_no_hit,
                 )
+                is_ep_timeout = bool(step_info.get("truncated", False))
+                self.run_logger.record_episode_timeout(is_ep_timeout)
                 damage_pct = max(0.0, 100.0 - boss_left)
                 recent_damages.append(damage_pct)
                 recent_survivals.append(float(ingame_sec))
@@ -1033,6 +1057,10 @@ class AsyncRLRunner:
                 status = "WIN!" if won else f"Ph{phase_reached}: {phase_hp_left:5.1f}% (All:{boss_left:4.1f}%)"
                 save_str = f" | SAVED: {', '.join(saved_notes)}" if saved_notes else ""
                 f8_tag = " [F8]" if actual_spd + 0.15 < last_applied_ts else ""
+                if step_info.get("truncated", False):
+                    f8_tag += " [TIMEOUT]"
+                if no_hit_tags:
+                    f8_tag += " " + " ".join(no_hit_tags)
                 if explore_phases_in_ep:
                     ph_str = ",".join(f"Ph{p}" for p in explore_phases_in_ep)
                     f8_tag += f" [EXPLORE:{ph_str}]"

@@ -136,7 +136,9 @@ class RecurrentSACTrainer:
         self.target_entropy_ground = self._calc_target_entropy(MultiDiscreteActor.GROUND_DIMS, self.entropy_ratio)
         self.target_entropy_plane = self._calc_target_entropy(MultiDiscreteActor.PLANE_DIMS, self.entropy_ratio)
 
-        self.log_alpha = torch.full((4, 4), math.log(self.init_alpha), device=self.device, requires_grad=True)
+        init_la = torch.full((4, 4), math.log(self.init_alpha), device=self.device)
+        init_la[2:].fill_(math.log(self.init_alpha_new_phases))
+        self.log_alpha = init_la.detach().clone().requires_grad_(True)
 
         # Оптимизаторы: weight_decay=0.0 для энкодера против потери пластичности на дистанции >15k upd
         use_fused = self.device.type == "cuda"
@@ -155,14 +157,18 @@ class RecurrentSACTrainer:
         )
         self.alpha_opt = torch.optim.Adam([self.log_alpha], lr=self.lr_alpha)
 
-        # Независимый 4-ступенчатый KL-якорь по фазам: None -> Base -> Refined -> Pro -> Master
+        # Независимый 5-ступенчатый KL + Feature якорь по фазам: None -> Base -> Mid -> Refined -> Pro -> Master
         self._anchor_actors: dict[int, Optional[MultiDiscreteActor]] = {1: None, 2: None, 3: None}
+        self._anchor_encoders: dict[int, Optional[VisionCore]] = {1: None, 2: None, 3: None}
         self._phase_anchor_tiers: dict[int, str] = {1: "None", 2: "None", 3: "None"}
         self._anchored_phases: set[int] = set()
         self._pro_anchored_phases: set[int] = set()
         self._phase_anchor_weights: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
         self._phase_clear_rates: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
         self._phase_visit_counts: dict[int, int] = {1: 0, 2: 0, 3: 0}
+        self._anchor_degrade_visits: dict[int, int] = {1: 0, 2: 0, 3: 0}
+        self._anchor_cooldown_visits: dict[int, int] = {1: 0, 2: 0, 3: 0}
+        self._no_hit_fail_streak: dict[int, int] = {1: 0, 2: 0, 3: 0}
         self._phase_stagnation_steps: dict[int, int] = {2: 0, 3: 0}
         self._lr_decayed: bool = False
 
@@ -206,7 +212,8 @@ class RecurrentSACTrainer:
         self.target_encoder.load_state_dict(t_enc_st)
         self.target_critic.load_state_dict(t_crt_st)
         with torch.no_grad():
-            self.log_alpha.fill_(math.log(self.init_alpha))
+            self.log_alpha[:2].fill_(math.log(self.init_alpha))
+            self.log_alpha[2:].fill_(math.log(self.init_alpha_new_phases))
             for head in (self.critic.q1_head, self.critic.q2_head, self.target_critic.q1_head, self.target_critic.q2_head):
                 head.mu.zero_()
                 head.nu.fill_(1.0)
@@ -233,19 +240,20 @@ class RecurrentSACTrainer:
         self.lr_actor: float = float(tr.get("lr_actor", 3e-4))
         self.lr_critic: float = float(tr.get("lr_critic", 3e-4))
         self.lr_alpha: float = float(tr.get("lr_alpha", 3e-4))
-        self.init_alpha: float = float(tr.get("init_alpha", 0.15))
-        self.entropy_ratio: float = float(tr.get("target_entropy_ratio", 0.45))
+        self.init_alpha: float = float(tr.get("init_alpha", 0.0045))
+        self.init_alpha_new_phases: float = float(tr.get("init_alpha_new_phases", 0.0085))
+        self.entropy_ratio: float = float(tr.get("target_entropy_ratio", 0.24))
         self.batch_size: int = int(tr.get("batch_size", 16))
         self.seq_len: int = int(tr.get("seq_len", 20))
         self.burn_in: int = int(tr.get("burn_in_steps", 8))
         self.inv_dyn_weight: float = float(tr.get("inverse_dynamics_weight", 0.15))
         self.popart_beta: float = float(tr.get("popart_beta", 3e-4))
         self.grad_clip: float = float(tr.get("grad_clip", 1.0))
-        self.q_actor_weight: float = float(tr.get("q_actor_weight", 1.35))
+        self.q_actor_weight: float = float(tr.get("q_actor_weight", 1.0))
         self.kl_anchor_weight: float = float(tr.get("kl_anchor_weight", 0.04))
-        self.kl_anchor_threshold: float = float(tr.get("kl_anchor_threshold", 0.80))
+        self.kl_anchor_threshold: float = float(tr.get("kl_anchor_threshold", 0.60))
         self.lr_decay_start_upd: int = int(tr.get("lr_decay_start_upd", 12000))
-        self.lr_decay_factor: float = float(tr.get("lr_decay_factor", 0.6))
+        self.lr_decay_factor: float = float(tr.get("lr_decay_factor", 1.0))
         min_aph = tr.get("min_alpha_phases", [0.022, 0.032, 0.042])
         self.min_alpha_phases: tuple[float, float, float] = (
             float(min_aph[0]),
@@ -268,60 +276,130 @@ class RecurrentSACTrainer:
                 param.requires_grad = not frozen
 
     def _snapshot_actor_for_phase(self, ph: int) -> None:
-        snap = copy.deepcopy(self.actor).eval()
-        for p in snap.parameters():
+        snap_act = copy.deepcopy(self.actor).eval()
+        for p in snap_act.parameters():
             p.requires_grad = False
-        self._anchor_actors[ph] = snap
+        self._anchor_actors[ph] = snap_act
+
+        snap_enc = copy.deepcopy(self.encoder).eval()
+        for p in snap_enc.parameters():
+            p.requires_grad = False
+        self._anchor_encoders[ph] = snap_enc
+        self._anchor_degrade_visits[ph] = 0
+        self._no_hit_fail_streak[ph] = 0
 
     def update_phase_clear_rates(
         self,
         rates: dict[int, float],
         visit_counts: Optional[dict[int, int]] = None,
         no_hit_streaks: Optional[dict[int, int]] = None,
+        last_phase_no_hit: Optional[dict[int, bool]] = None,
     ) -> None:
-        """Независимый 4-ступенчатый KL-якорь: Base (65%) -> Refined (80%) -> Pro (80%+2 чистых) -> Master (95%+3 чистых)."""
-        base_thr = min(0.65, float(self.kl_anchor_threshold))
+        """Независимый 5-ступенчатый KL + Feature якорь с предохранителем отката (target - 10% на 30 поп. -> снятие + кулдаун 25 поп.)."""
+        base_thr = min(0.60, float(self.kl_anchor_threshold))
+        degrade_thresholds = {
+            "Base": base_thr - 0.10,
+            "Mid": 0.65,
+            "Refined": 0.75,
+            "Pro": 0.75,
+            "Master": 0.85,
+        }
         for ph in (1, 2, 3):
             r = float(rates.get(ph, 0.0))
             self._phase_clear_rates[ph] = r
+            prev_visits = self._phase_visit_counts.get(ph, 0)
             if visit_counts is not None:
                 self._phase_visit_counts[ph] = int(visit_counts.get(ph, 0))
             visits = self._phase_visit_counts.get(ph, 0)
+            new_visit = visits > prev_visits
             streak = int(no_hit_streaks.get(ph, 0)) if no_hit_streaks is not None else 0
             cur_tier = self._phase_anchor_tiers.get(ph, "None")
 
-            if visits >= 25 and r >= base_thr and cur_tier == "None":
+            if new_visit and self._anchor_cooldown_visits[ph] > 0:
+                self._anchor_cooldown_visits[ph] = max(0, self._anchor_cooldown_visits[ph] - 1)
+
+            # Тонкий откат верхних якорей при серии неидеальных проходов подряд (8 на Master -> Pro, 6 на Pro -> Refined)
+            if new_visit and last_phase_no_hit is not None and ph in last_phase_no_hit:
+                if bool(last_phase_no_hit[ph]):
+                    self._no_hit_fail_streak[ph] = 0
+                elif cur_tier in ("Master", "Pro"):
+                    self._no_hit_fail_streak[ph] += 1
+                    if cur_tier == "Master" and self._no_hit_fail_streak[ph] >= 8:
+                        self._phase_anchor_tiers[ph] = "Pro"
+                        self._phase_anchor_weights[ph] = 0.20
+                        self._no_hit_fail_streak[ph] = 0
+                        cur_tier = "Pro"
+                        print(f"[Trainer] Фаза {ph}: 8 неидеальных проходов подряд -> откат якоря Master -> Pro (w=0.20)!")
+                    elif cur_tier == "Pro" and self._no_hit_fail_streak[ph] >= 6:
+                        self._pro_anchored_phases.discard(ph)
+                        self._phase_anchor_tiers[ph] = "Refined"
+                        self._phase_anchor_weights[ph] = 0.13
+                        self._no_hit_fail_streak[ph] = 0
+                        cur_tier = "Refined"
+                        print(f"[Trainer] Фаза {ph}: 6 неидеальных проходов подряд -> откат якоря Pro -> Refined (w=0.13)!")
+
+            # Предохранитель: если винрейт ниже целевого на 10% в течение 30 заходов подряд -> снимаем якорь и даём 25 поп. на переобучение
+            if cur_tier != "None" and new_visit:
+                drop_thr = float(degrade_thresholds.get(cur_tier, 0.50))
+                if r < drop_thr:
+                    self._anchor_degrade_visits[ph] += 1
+                    if self._anchor_degrade_visits[ph] >= 30:
+                        self._anchored_phases.discard(ph)
+                        self._pro_anchored_phases.discard(ph)
+                        self._phase_anchor_tiers[ph] = "None"
+                        self._phase_anchor_weights[ph] = 0.0
+                        self._anchor_actors[ph] = None
+                        self._anchor_encoders[ph] = None
+                        self._anchor_degrade_visits[ph] = 0
+                        self._anchor_cooldown_visits[ph] = 25
+                        print(
+                            f"[Trainer] Фаза {ph}: просадка {r * 100:.1f}% (< {drop_thr * 100:.0f}% за 30 поп.) "
+                            f"-> якорь {cur_tier} СНЯТ (кулдаун 25 заходов для переобучения)!"
+                        )
+                        cur_tier = "None"
+                else:
+                    self._anchor_degrade_visits[ph] = 0
+
+            if visits >= 25 and self._anchor_cooldown_visits[ph] == 0 and r >= base_thr and cur_tier == "None":
                 self._anchored_phases.add(ph)
                 self._phase_anchor_tiers[ph] = "Base"
-                self._phase_anchor_weights[ph] = 0.065
+                self._phase_anchor_weights[ph] = 0.06
                 self._snapshot_actor_for_phase(ph)
-                print(f"[Trainer] Фаза {ph}: {r * 100:.1f}% ({visits} поп.) -> включён Base KL-якорь (w=0.065)!")
+                print(f"[Trainer] Фаза {ph}: {r * 100:.1f}% ({visits} поп.) -> включён Base KL-якорь (w=0.06)!")
                 cur_tier = "Base"
 
-            if visits >= 25 and r >= 0.80 and cur_tier == "Base":
+            if visits >= 25 and r >= 0.75 and cur_tier == "Base":
+                self._anchored_phases.add(ph)
+                self._phase_anchor_tiers[ph] = "Mid"
+                self._phase_anchor_weights[ph] = 0.09
+                self._snapshot_actor_for_phase(ph)
+                print(f"[Trainer] Фаза {ph}: {r * 100:.1f}% -> снимок якоря обновлён до Mid (w=0.09)!")
+                cur_tier = "Mid"
+
+            if visits >= 25 and r >= 0.85 and cur_tier in ("Base", "Mid"):
                 self._anchored_phases.add(ph)
                 self._phase_anchor_tiers[ph] = "Refined"
-                self._phase_anchor_weights[ph] = 0.065
+                self._phase_anchor_weights[ph] = 0.13
                 self._snapshot_actor_for_phase(ph)
-                print(f"[Trainer] Фаза {ph}: {r * 100:.1f}% -> снимок якоря обновлён до Refined (w=0.065)!")
+                print(f"[Trainer] Фаза {ph}: {r * 100:.1f}% -> снимок якоря обновлён до Refined (w=0.13)!")
                 cur_tier = "Refined"
 
-            if visits >= 25 and r >= 0.80 and streak >= 2 and cur_tier in ("Base", "Refined"):
+            if visits >= 25 and r >= 0.85 and streak >= 2 and cur_tier in ("Base", "Mid", "Refined"):
                 self._anchored_phases.add(ph)
                 self._pro_anchored_phases.add(ph)
                 self._phase_anchor_tiers[ph] = "Pro"
-                self._phase_anchor_weights[ph] = 0.12
+                self._phase_anchor_weights[ph] = 0.20
                 self._snapshot_actor_for_phase(ph)
-                print(f"[Trainer] Фаза {ph}: {r * 100:.1f}% ({streak} чистых подряд) -> включён PRO KL-якорь (w=0.12)!")
+                print(f"[Trainer] Фаза {ph}: {r * 100:.1f}% ({streak} чистых подряд) -> включён PRO KL-якорь (w=0.20)!")
                 cur_tier = "Pro"
 
             if visits >= 25 and r >= 0.95 and streak >= 3 and cur_tier == "Pro":
                 self._anchored_phases.add(ph)
                 self._pro_anchored_phases.add(ph)
                 self._phase_anchor_tiers[ph] = "Master"
-                self._phase_anchor_weights[ph] = 0.14
+                self._phase_anchor_weights[ph] = 0.28
                 self._snapshot_actor_for_phase(ph)
-                print(f"[Trainer] Фаза {ph}: {r * 100:.1f}% ({streak} чистых подряд) -> обновлён MASTER KL-якорь (w=0.14)!")
+                print(f"[Trainer] Фаза {ph}: {r * 100:.1f}% ({streak} чистых подряд) -> обновлён MASTER KL-якорь (w=0.28)!")
 
     @property
     def alpha(self) -> torch.Tensor:
@@ -471,12 +549,32 @@ class RecurrentSACTrainer:
         y_norm_q2 = self.critic.q2_head.normalize(y_target.float())
 
         # 4. Единый проход Critic + Encoder + Inverse Dynamics (burn_in кадров без grad в CNN -> экономия ~1.6 ГБ VRAM)
+        anchor_feats_by_ph: dict[int, torch.Tensor] = {}
         with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_amp):
             all_feat, _, all_z_emb, _ = self.encoder(frames, hud, None, burn_in=bi)
             feat = all_feat[:, bi:]
             z_emb = all_z_emb[:, bi:]
             q1_pred, q2_pred = self.critic(feat, act_train, level_mode=level_mode)
             critic_loss = F.smooth_l1_loss(q1_pred.float(), y_norm_q1, beta=1.0) + F.smooth_l1_loss(q2_pred.float(), y_norm_q2, beta=1.0)
+
+            # Защита признаков VisionCore + GRU от размывания на уже освоенных фазах (Feature Anchoring)
+            feat_anchor_loss = torch.tensor(0.0, device=self.device)
+            if self._anchored_phases and phase_train is not None and not self._cnn_frozen:
+                ph_flat_enc = torch.clamp(phase_train.long().reshape(b, -1), 0, 3)
+                for aph in self._anchored_phases:
+                    anc_enc = self._anchor_encoders.get(aph)
+                    if anc_enc is None:
+                        continue
+                    mask_ph = (ph_flat_enc == aph)
+                    if not mask_ph.any():
+                        continue
+                    with torch.no_grad():
+                        anc_all_feat, _, _, _ = anc_enc(frames, hud, None, burn_in=bi)
+                        anc_feat = anc_all_feat[:, bi:]
+                    anchor_feats_by_ph[aph] = anc_feat
+                    w_feat = 0.06 if self._phase_anchor_tiers.get(aph) in ("Pro", "Master") else 0.03
+                    feat_diff = (feat.float() - anc_feat.float()).pow(2).mean(dim=-1)
+                    feat_anchor_loss = feat_anchor_loss + w_feat * torch.where(mask_ph, feat_diff, 0.0).mean()
 
             inv_loss = torch.tensor(0.0, device=self.device)
             if z_emb.shape[1] >= 2 and not self._cnn_frozen:
@@ -493,7 +591,7 @@ class RecurrentSACTrainer:
                     target_j = act_train[:, :-1, 2].reshape(-1).long()
                     inv_loss = 0.5 * (F.cross_entropy(logits_h, target_h) + F.cross_entropy(logits_j, target_j))
 
-            total_enc_critic_loss = critic_loss + self.inv_dyn_weight * inv_loss
+            total_enc_critic_loss = critic_loss + self.inv_dyn_weight * inv_loss + feat_anchor_loss
         del frames
 
         self.encoder_opt.zero_grad(set_to_none=True)
@@ -516,7 +614,7 @@ class RecurrentSACTrainer:
         # 5. Масштабно-инвариантное обновление Actor: все члены приведены к единой нормализованной шкале PopArt (1 / sigma)
         feat_det = feat.detach()
         popart_sigma = (
-            0.5 * (self.critic.q1_head.sigma + self.critic.q2_head.sigma).detach().float().clamp(min=1e-4)
+            0.5 * (self.critic.q1_head.sigma + self.critic.q2_head.sigma).detach().float().squeeze().clamp(min=1e-4)
         )
         with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_amp):
             q_pi_norm, ent_pi, head_ents = self._compute_expected_q_and_entropy(
@@ -537,8 +635,9 @@ class RecurrentSACTrainer:
                         if not mask_ph.any():
                             continue
                         w_val = float(self._phase_anchor_weights.get(aph, self.kl_anchor_weight))
+                        anc_in_feat = anchor_feats_by_ph.get(aph, feat_det)
                         with torch.no_grad():
-                            _, anc_log_probs = self._anchor_actors[aph].evaluate_probs(feat_det, level_mode=level_mode)
+                            _, anc_log_probs = self._anchor_actors[aph].evaluate_probs(anc_in_feat, level_mode=level_mode)
                         kl_ph = torch.zeros_like(ph_flat, dtype=torch.float32)
                         for cp, clp, alp in zip(cur_probs, cur_log_probs, anc_log_probs):
                             kl_ph = kl_ph + (cp.float() * (clp.float() - alp.float())).sum(dim=-1)
@@ -567,6 +666,7 @@ class RecurrentSACTrainer:
             dtype=head_ents.dtype,
         ).view(1, 1, len(dims))
 
+        tier_ent_mult = {"Base": 0.85, "Mid": 0.75, "Refined": 0.65, "Pro": 0.45, "Master": 0.25}
         if phase_train is None:
             step_log_alpha_heads = self.log_alpha[1, :len(dims)].view(1, 1, len(dims)).expand_as(head_ents)
             target_head_ents = base_target_ents
@@ -575,7 +675,8 @@ class RecurrentSACTrainer:
             step_log_alpha_heads = self.log_alpha[:, :len(dims)][idx_ph]
             ent_scale = torch.ones_like(idx_ph, dtype=head_ents.dtype)
             for aph in self._anchored_phases:
-                sc = 0.70 if aph in self._pro_anchored_phases else 0.80
+                tier = self._phase_anchor_tiers.get(aph, "Base")
+                sc = float(tier_ent_mult.get(tier, 0.80))
                 ent_scale = torch.where(idx_ph == aph, sc, ent_scale)
             target_head_ents = base_target_ents * ent_scale.unsqueeze(-1)
 
@@ -589,7 +690,7 @@ class RecurrentSACTrainer:
             alpha_loss = torch.tensor(0.0, device=self.device, dtype=torch.float32)
             for ph_i in (0, 1, 2, 3):
                 mask_p = (idx_ph == ph_i)
-                if int(mask_p.sum().item()) >= 30:
+                if int(mask_p.sum().item()) >= 10:
                     ph_scale = 0.20 if ph_i >= 2 else 1.0
                     alpha_ph = self.log_alpha[ph_i, :len(dims)].exp().view(1, len(dims))
                     alpha_loss = alpha_loss + ph_scale * (alpha_ph * ent_diff[mask_p]).mean()
@@ -599,13 +700,26 @@ class RecurrentSACTrainer:
             alpha_loss.backward()
             self.alpha_opt.step()
         with torch.no_grad():
-            max_log_alpha = math.log(0.025)
+            base_max_a = 0.025
             ph3_ready = (self._phase_visit_counts.get(3, 0) >= 15) and (self._phase_clear_rates.get(3, 0.0) >= 0.20)
             ph3_min = 0.0030 if ph3_ready else self.min_alpha_phases[2]
-            self.log_alpha[0].clamp_(math.log(self.min_alpha_phases[0]), max_log_alpha)
-            self.log_alpha[1].clamp_(math.log(self.min_alpha_phases[0]), max_log_alpha)
-            self.log_alpha[2].clamp_(math.log(self.min_alpha_phases[1]), max_log_alpha)
-            self.log_alpha[3].clamp_(math.log(ph3_min), max_log_alpha)
+            ph_base_mins = {
+                0: self.min_alpha_phases[0],
+                1: self.min_alpha_phases[0],
+                2: self.min_alpha_phases[1],
+                3: ph3_min,
+            }
+            # Ступенчатое сжатие коридора Alpha при росте уровня якоря: Base -> Mid -> Refined -> Pro -> Master
+            tier_max_a = {"Base": 0.0040, "Mid": 0.0033, "Refined": 0.0028, "Pro": 0.0024, "Master": 0.0005}
+            for ph_i in (0, 1, 2, 3):
+                tier = self._phase_anchor_tiers.get(ph_i, "None")
+                if tier in tier_max_a:
+                    hi_a = float(tier_max_a[tier])
+                    lo_a = 0.0004 if tier == "Master" else min(ph_base_mins[ph_i], hi_a * 0.90)
+                else:
+                    hi_a = base_max_a
+                    lo_a = ph_base_mins[ph_i]
+                self.log_alpha[ph_i].clamp_(math.log(lo_a), math.log(hi_a))
 
             # Анти-стагнация Alpha на редких фазах 2 и 3 при отсутствии прогресса за 1000 обновлений
             for ph in (2, 3):
@@ -642,16 +756,16 @@ class RecurrentSACTrainer:
         if self.update_steps % 4 == 0 or not self._last_metrics_cache:
             alpha_snap = self.alpha.detach().float()
             scalars = torch.stack([
-                critic_loss.detach().float(),
-                actor_loss.detach().float(),
-                inv_loss.detach().float(),
-                alpha_snap[1:].mean(),
-                ent_pi.detach().mean().float(),
-                self.critic.q1_head.sigma.detach().float().squeeze(),
-                rew_train.detach().mean().float(),
-                alpha_snap[1].mean(),
-                alpha_snap[2].mean(),
-                alpha_snap[3].mean(),
+                critic_loss.detach().float().reshape(()),
+                actor_loss.detach().float().reshape(()),
+                inv_loss.detach().float().reshape(()),
+                alpha_snap[1:].mean().reshape(()),
+                ent_pi.detach().mean().float().reshape(()),
+                self.critic.q1_head.sigma.detach().float().reshape(()),
+                rew_train.detach().mean().float().reshape(()),
+                alpha_snap[1].mean().reshape(()),
+                alpha_snap[2].mean().reshape(()),
+                alpha_snap[3].mean().reshape(()),
             ]).cpu().tolist()
             self._last_metrics_cache = {
                 "critic_loss": float(scalars[0]),
@@ -729,6 +843,9 @@ class RecurrentSACTrainer:
             "anchor_actors": {
                 int(ph): net.state_dict() for ph, net in self._anchor_actors.items() if net is not None
             },
+            "anchor_encoders": {
+                int(ph): net.state_dict() for ph, net in self._anchor_encoders.items() if net is not None
+            },
             "phase_clear_rates": dict(self._phase_clear_rates),
             "phase_visit_counts": dict(self._phase_visit_counts),
             "meta": extra_meta or {},
@@ -757,8 +874,8 @@ class RecurrentSACTrainer:
                     self.log_alpha.copy_(loaded_la.unsqueeze(1).expand_as(self.log_alpha))
                 elif loaded_la.shape == self.log_alpha.shape:
                     self.log_alpha.copy_(loaded_la)
-                # При загрузке чекпоинта принудительно размораживаем Alpha для Фаз 2 и 3 до >= 0.038
-                min_unfreeze_log = math.log(0.038)
+                # При загрузке чекпоинта принудительно размораживаем Alpha для Фаз 2 и 3 до >= 0.0038
+                min_unfreeze_log = math.log(0.0038)
                 self.log_alpha[2].clamp_(min=min_unfreeze_log)
                 self.log_alpha[3].clamp_(min=min_unfreeze_log)
 
@@ -809,6 +926,14 @@ class RecurrentSACTrainer:
                     for p in snap.parameters():
                         p.requires_grad = False
                     self._anchor_actors[p_id] = snap
+            if isinstance(ckpt.get("anchor_encoders"), dict):
+                for p_str, sd in ckpt["anchor_encoders"].items():
+                    p_id = int(p_str)
+                    snap_e = copy.deepcopy(self.encoder).eval()
+                    snap_e.load_state_dict(sd)
+                    for p in snap_e.parameters():
+                        p.requires_grad = False
+                    self._anchor_encoders[p_id] = snap_e
             elif ckpt.get("anchor_actor") is not None:
                 for p_id in self._anchored_phases:
                     snap = copy.deepcopy(self.actor).eval()

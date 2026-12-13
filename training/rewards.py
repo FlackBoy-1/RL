@@ -38,15 +38,15 @@ class RewardCalculator:
         self.phase_bonus: float = float(rw.get("phase_transition_bonus", 0.8))
         pt_bonuses = rw.get("phase_transition_bonuses", {})
         self.phase_bonus_hp3: float = float(pt_bonuses.get("hp3", 0.8))
-        self.phase_bonus_hp2: float = float(pt_bonuses.get("hp2", 0.6))
-        self.phase_bonus_hp1: float = float(pt_bonuses.get("hp1", 0.4))
+        self.phase_bonus_hp2: float = float(pt_bonuses.get("hp2", 0.8))
+        self.phase_bonus_hp1: float = float(pt_bonuses.get("hp1", 0.8))
         self.parry_bonus: float = float(rw.get("parry_bonus", 0.2))
         self.win_bonus: float = float(rw.get("win_bonus", 5.0))
 
         hp_pen = rw.get("hp_penalties", {})
-        self.pen_hp3: float = float(hp_pen.get("lost_3rd", -1.2))
-        self.pen_hp2: float = float(hp_pen.get("lost_2nd", -2.5))
-        self.pen_death: float = float(hp_pen.get("death", -3.3))
+        self.pen_hp3: float = float(hp_pen.get("lost_3rd", -0.9))
+        self.pen_hp2: float = float(hp_pen.get("lost_2nd", -0.9))
+        self.pen_death: float = float(hp_pen.get("death", -0.9))
 
         self.survival_bonus: float = float(rw.get("survival_bonus", 0.0))
         self.anti_afk_max_penalty: float = float(rw.get("anti_afk_max_penalty", -0.8))
@@ -77,6 +77,11 @@ class RewardCalculator:
     @property
     def episode_reward(self) -> float:
         return self._episode_reward
+
+    def is_stagnant(self, cur_timer: float, timeout_sec: float = 18.0) -> bool:
+        """Возвращает True, если в активном бою прошло >= timeout_sec без попаданий и смены фаз."""
+        return bool(cur_timer >= 4.5 and (cur_timer - self._last_damage_timer) >= float(timeout_sec))
+
     def compute(self, telemetry: Dict[str, Any]) -> float:
         """Вычисляет скалярную награду по телеметрии одного тика от BridgeServer."""
         reward = 0.0
@@ -144,10 +149,10 @@ class RewardCalculator:
                 reward += self.pen_death
                 self._death_penalized = True
         else:
-            # 7. Анти-АФК штраф: срабатывает через 4.5с без урона (блокирует заход за спину босса)
-            if cur_timer >= 4.5 and (cur_timer - self._last_damage_timer) >= 4.5:
+            # 7. Анти-АФК штраф с защитным потолком (-0.8 макс. за бой) для стабильности PopArt
+            if cur_timer >= 4.5 and (cur_timer - self._last_damage_timer) >= 20.0:
                 if self._anti_afk_penalty_acc > self.anti_afk_max_penalty:
-                    step_pen = max(-0.005, self.anti_afk_max_penalty - self._anti_afk_penalty_acc)
+                    step_pen = max(-0.0025, self.anti_afk_max_penalty - self._anti_afk_penalty_acc)
                     reward += step_pen
                     self._anti_afk_penalty_acc += step_pen
             if 4.5 <= cur_timer <= 75.0:

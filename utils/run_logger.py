@@ -46,7 +46,20 @@ class RunLogger:
 
         self._crossed_alphas: set[float] = set()
         self._last_audit_upd: int = 0
+        self._timeouts_since_audit: int = 0
+        self._total_timeouts: int = 0
+        self._recent_timeouts: list[int] = []
         self.log_event("run_started", {"run_dir": str(self.run_dir), "resume": resume})
+
+    def record_episode_timeout(self, is_timeout: bool) -> None:
+        """Фиксирует завершение эпизода по таймауту для статистики аудита."""
+        val = 1 if is_timeout else 0
+        self._recent_timeouts.append(val)
+        if len(self._recent_timeouts) > 60:
+            self._recent_timeouts.pop(0)
+        if is_timeout:
+            self._timeouts_since_audit += 1
+            self._total_timeouts += 1
 
     def log_event(self, event_type: str, payload: Dict[str, Any]) -> None:
         record = {
@@ -101,6 +114,10 @@ class RunLogger:
             self._last_audit_upd = upd
             triggered_reason = f"periodic_upd_{upd}"
 
+        to_interval = int(self._timeouts_since_audit)
+        self._timeouts_since_audit = 0
+        to_rate_60 = (sum(self._recent_timeouts) / len(self._recent_timeouts) * 100.0) if self._recent_timeouts else 0.0
+
         q1_mu = float(trainer.critic.q1_head.mu.item())
         q1_sig = float(trainer.critic.q1_head.sigma.item())
         avg_dmg = float(np.mean(recent_damages[-20:])) if recent_damages else 0.0
@@ -109,12 +126,14 @@ class RunLogger:
         max_surv = float(np.max(recent_survivals)) if recent_survivals else 0.0
 
         policy_stats: Dict[str, Any] = {}
+        policy_by_phase: Dict[int, Dict[str, Any]] = {1: {}, 2: {}, 3: {}}
         q_spread = 0.0
         if sample_batch is not None:
             try:
                 with torch.no_grad(), torch.amp.autocast("cuda", dtype=trainer._amp_dtype, enabled=trainer._use_amp):
                     raw_seq = torch.from_numpy(sample_batch["raw_seq_frames"][:8]).to(trainer.device)
                     hud = torch.from_numpy(sample_batch["hud"][:8]).to(trainer.device)
+                    ph_np = sample_batch["phase_ids"][:8] if "phase_ids" in sample_batch else None
                     aug_dtype = trainer._amp_dtype if trainer._use_amp else torch.float32
                     aug_seq, _ = trainer.augmenter(raw_seq, None, out_dtype=aug_dtype)
                     b, t_plus = aug_seq.shape[:2]
@@ -129,6 +148,15 @@ class RunLogger:
                             "mean": [round(float(x), 3) for x in arr.mean(axis=(0, 1))],
                             "std": [round(float(x), 3) for x in arr.std(axis=(0, 1))],
                         }
+                        if ph_np is not None:
+                            for ph_i in (1, 2, 3):
+                                mask = (ph_np == ph_i)
+                                if int(mask.sum()) >= 4:
+                                    sub = arr[mask]
+                                    policy_by_phase[ph_i][name] = {
+                                        "mean": [round(float(x), 3) for x in sub.mean(axis=0)],
+                                        "std": [round(float(x), 3) for x in sub.std(axis=0)],
+                                    }
                     acts_s, _, _ = trainer.actor.sample(feat[:, -1], level_mode="Level", deterministic=False)
                     q1_d, q2_d = trainer.critic.forward_denorm(feat[:, -1], acts_s, level_mode="Level")
                     q_min = torch.min(q1_d, q2_d)
@@ -167,6 +195,9 @@ class RunLogger:
                 "max_damage_pct": round(max_dmg, 2),
                 "avg_survival_20_sec": round(avg_surv, 2),
                 "max_survival_sec": round(max_surv, 2),
+                "timeouts_since_last_audit": to_interval,
+                "total_timeouts": int(self._total_timeouts),
+                "timeout_rate_60_pct": round(to_rate_60, 1),
                 "losses": {k: round(float(v), 5) for k, v in last_metrics.items()},
                 "weight_norms": {
                     "encoder": round(self._param_norm(trainer.encoder), 3),
@@ -174,5 +205,8 @@ class RunLogger:
                     "critic": round(self._param_norm(trainer.critic), 3),
                 },
                 "policy_distribution": policy_stats,
+                "policy_distribution_ph1": policy_by_phase[1],
+                "policy_distribution_ph2": policy_by_phase[2],
+                "policy_distribution_ph3": policy_by_phase[3],
             },
         )
