@@ -305,29 +305,36 @@ if __name__ == "__main__":
     real = guard.check(force=True)
     print(f"Реальные датчики -> GPU: {real.gpu_temp}°C | VRAM: {real.used_vram_mb}/{real.total_vram_mb} MB | Free RAM: {real.free_ram_mb} MB | time_scale: {real.time_scale}x")
 
-    act = guard.evaluate(gpu_temp=60.0, cpu_temp=55.0, free_ram_mb=8000)
+    safe_ram = guard.ram_yellow_mb + 2000
+    act = guard.evaluate(gpu_temp=60.0, cpu_temp=55.0, free_ram_mb=safe_ram)
     assert act.time_scale == guard.max_multiplier and not act.paused and act.ram_level == "normal"
 
-    act = guard.evaluate(gpu_temp=73.0, cpu_temp=60.0, free_ram_mb=8000)
-    assert act.time_scale == (guard.max_multiplier - guard.step_decrease) and not act.paused
+    act = guard.evaluate(gpu_temp=guard.target_gpu_temp + 1.0, cpu_temp=55.0, free_ram_mb=safe_ram)
+    smooth_dec = min(guard.step_decrease, 0.25)
+    expected_ts = max(guard.min_multiplier, round(guard.max_multiplier - smooth_dec, 2))
+    assert act.time_scale == expected_ts and not act.paused
 
-    act = guard.evaluate(gpu_temp=81.0, cpu_temp=65.0, free_ram_mb=8000)
-    assert act.time_scale == 1.0 and not act.paused
+    act = guard.evaluate(gpu_temp=guard.max_gpu_temp + 1.0, cpu_temp=55.0, free_ram_mb=safe_ram)
+    assert act.time_scale == guard.min_multiplier and not act.paused
 
-    act = guard.evaluate(gpu_temp=86.0, cpu_temp=70.0, free_ram_mb=8000)
+    act = guard.evaluate(gpu_temp=guard.emergency_gpu_temp + 1.0, cpu_temp=55.0, free_ram_mb=safe_ram)
     assert act.paused and act.emergency_checkpoint and emergency_calls[0] == 1
 
-    act = guard.evaluate(gpu_temp=62.0, cpu_temp=55.0, free_ram_mb=8000)
-    assert not act.paused and act.time_scale == 1.25
+    act = guard.evaluate(gpu_temp=60.0, cpu_temp=55.0, free_ram_mb=safe_ram)
+    expected_resume_ts = min(guard.max_multiplier, round(guard.min_multiplier + guard.step_increase, 2))
+    assert not act.paused and act.time_scale == expected_resume_ts
 
-    act_y = guard.evaluate(gpu_temp=60.0, cpu_temp=55.0, free_ram_mb=2000)
-    assert act_y.ram_level == "yellow" and act_y.gc_triggered and not act_y.paused
+    ram_y = (guard.ram_yellow_mb + guard.ram_orange_mb) // 2
+    act_y = guard.evaluate(gpu_temp=60.0, cpu_temp=55.0, free_ram_mb=ram_y)
+    assert act_y.ram_level == "yellow" and not act_y.gc_triggered and not act_y.paused
 
-    act_o = guard.evaluate(gpu_temp=60.0, cpu_temp=55.0, free_ram_mb=1200)
-    assert act_o.ram_level == "orange" and act_o.batch_scale == 0.5 and not act_o.paused
+    ram_o = (guard.ram_orange_mb + guard.ram_red_mb) // 2
+    act_o = guard.evaluate(gpu_temp=60.0, cpu_temp=55.0, free_ram_mb=ram_o)
+    assert act_o.ram_level == "orange" and act_o.gc_triggered and act_o.batch_scale == 0.5 and not act_o.paused
 
-    act_r = guard.evaluate(gpu_temp=60.0, cpu_temp=55.0, free_ram_mb=600)
-    assert act_r.ram_level == "red" and act_r.batch_scale == 0.25 and act_r.paused and emergency_calls[0] == 2
+    ram_r = max(100, guard.ram_red_mb - 100)
+    act_r = guard.evaluate(gpu_temp=60.0, cpu_temp=55.0, free_ram_mb=ram_r)
+    assert act_r.ram_level == "red" and act_r.gc_triggered and act_r.batch_scale == 0.25 and act_r.paused and emergency_calls[0] == 2
 
     guard.shutdown()
     print("Все проверки порогов GPU и RAM (yellow/orange/red + emergency): OK")

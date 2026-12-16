@@ -12,7 +12,7 @@ model:
   encoder:
     type: IMPALA-ResNet
     blocks: 3
-    feature_dim: 512
+    feature_dim: 384
   attention:
     enabled: true
     type: spatial
@@ -27,7 +27,6 @@ rewards:
   boss_damage_scale: 0.01
   minion_damage_scale: 0.001
   minion_decay: 0.85
-  phase_transition_bonus: 0.8
   phase_transition_bonuses:
     hp3: 0.8
     hp2: 0.8
@@ -38,41 +37,37 @@ rewards:
   survival_bonus: 0.0
   anti_afk_max_penalty: -0.8
   hp_penalties:
-    lost_3rd: -0.9
-    lost_2nd: -0.9
-    death: -0.9
+    lost_3rd: -0.95
+    lost_2nd: -0.95
+    death: -0.95
   time_penalty:
     winrate_threshold: 0.5
     penalty_per_step: 0.0
 training:
-  algorithm: Recurrent Multi-Discrete SAC
+  algorithm: Recurrent Multi-Discrete SAC v2.2 (Damage-Trend Alpha + Phase Heads)
+  seed: null
   lr_encoder: 0.0003
   lr_actor: 3e-4
   lr_critic: 3e-4
-  lr_alpha: 1e-2
+  lr_alpha: 2e-4
+  critic_updates_per_step: 2
   gamma: 0.99
   n_step: 12
   tau: 0.005
   init_alpha: 0.0045
-  init_alpha_new_phases: 0.0085
-  target_entropy_ratio: 0.24
-  min_alpha_phases:
-  - 0.0022
-  - 0.0032
-  - 0.0042
+  min_alpha: 0.0020
+  max_alpha: 0.0120
   q_actor_weight: 1.0
-  kl_anchor_weight: 0.04
-  kl_anchor_threshold: 0.6
-  lr_decay_start_upd: 12000
-  lr_decay_factor: 1.0
+  feat_anchor_weight: 0.06
+  feat_anchor_threshold: 0.65
   batch_size: 11
   seq_len: 42
   burn_in_steps: 10
   inverse_dynamics_weight: 0.35
-  popart_beta: 1e-4
+  popart_beta: 3e-4
   grad_clip: 1.0
   update_freq: 1
-  warmup_steps: 3500
+  warmup_steps: 6000
   resume_warmup_steps: 1500
 actions:
   ground_boss_head:
@@ -110,23 +105,18 @@ actions:
   always_on_fire: true
   sticky_actions:
     enabled: true
-    horizontal_probability: 0.06
+    horizontal_probability: 0.0
     jump_deterministic: true
 buffer:
-  type: Prioritized Sequence Replay Buffer
+  type: Sequence Replay Buffer
   max_size: 80000
-  elite_pocket_size: 4000
-  elite_min_steps: 100
-  sequence_length: 42
   jpeg_quality: 85
-  burn_in_steps: 10
 checkpoints:
   freeze_cnn_on_new_island: true
   freeze_steps: 15000
   save_best_winrate: true
   save_best_damage: true
 hardware_guard:
-  mixed_precision: false
   target_gpu_temp: 72
   target_cpu_temp: 75
   max_gpu_temp: 80
@@ -141,7 +131,3 @@ hardware_guard:
     yellow: 2500
     orange: 1500
     red: 800
-distillation:
-  enabled: true
-  kl_divergence_weight: 0.1
-  replay_per_expert: 50

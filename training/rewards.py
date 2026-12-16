@@ -44,9 +44,9 @@ class RewardCalculator:
         self.win_bonus: float = float(rw.get("win_bonus", 5.0))
 
         hp_pen = rw.get("hp_penalties", {})
-        self.pen_hp3: float = float(hp_pen.get("lost_3rd", -0.9))
-        self.pen_hp2: float = float(hp_pen.get("lost_2nd", -0.9))
-        self.pen_death: float = float(hp_pen.get("death", -0.9))
+        self.pen_hp3: float = float(hp_pen.get("lost_3rd", -1.0))
+        self.pen_hp2: float = float(hp_pen.get("lost_2nd", -1.0))
+        self.pen_death: float = float(hp_pen.get("death", -1.0))
 
         self.survival_bonus: float = float(rw.get("survival_bonus", 0.0))
         self.anti_afk_max_penalty: float = float(rw.get("anti_afk_max_penalty", -0.8))
@@ -62,6 +62,7 @@ class RewardCalculator:
         self._death_penalized: bool = False
         self._last_damage_timer: float = 0.0
         self._anti_afk_penalty_acc: float = 0.0
+        self._phase_boss_dmg_acc: float = 0.0
 
     def record_episode_result(self, won: bool) -> float:
         """Фиксирует исход боя в скользящем окне и возвращает текущий winrate (0..1)."""
@@ -94,6 +95,7 @@ class RewardCalculator:
             boss_dmg = 0.0
         if boss_dmg > 0.0:
             reward += boss_dmg * self.boss_dmg_scale
+            self._phase_boss_dmg_acc += boss_dmg
             # Сбрасываем серию фарма миньонов, если агент снова бьёт босса
             self._minion_streak = 0
             self._last_damage_timer = cur_timer
@@ -122,16 +124,18 @@ class RewardCalculator:
                         self._death_penalized = True
         self._prev_hp = max(0, cur_hp)
 
-        # 4. Дифференцированный бонус за переход фазы от оставшегося HP (+0.8 / +0.6 / +0.4)
+        # 4. Бонус за переход фазы (не начисляется, если фаза пропущена без боя < 20 HP, напр. секретный скип Лука)
         # и заморозка таймера анти-АФК на +3.5с (на время неуязвимой анимации выхода следующей фазы)
         if is_phase_change:
             self._last_damage_timer = max(self._last_damage_timer, cur_timer + 3.5)
-            if self._prev_hp >= 3:
-                reward += self.phase_bonus_hp3
-            elif self._prev_hp == 2:
-                reward += self.phase_bonus_hp2
-            else:
-                reward += self.phase_bonus_hp1
+            if self._phase_boss_dmg_acc >= 20.0:
+                if self._prev_hp >= 3:
+                    reward += self.phase_bonus_hp3
+                elif self._prev_hp == 2:
+                    reward += self.phase_bonus_hp2
+                else:
+                    reward += self.phase_bonus_hp1
+            self._phase_boss_dmg_acc = 0.0
 
         # 5. Бонус за успешное парирование (+0.20)
         parries = int(telemetry.get("parries", 0))
@@ -149,10 +153,10 @@ class RewardCalculator:
                 reward += self.pen_death
                 self._death_penalized = True
         else:
-            # 7. Анти-АФК штраф с защитным потолком (-0.8 макс. за бой) для стабильности PopArt
-            if cur_timer >= 4.5 and (cur_timer - self._last_damage_timer) >= 20.0:
+            # 7. Анти-АФК штраф (включается через 8 без урона — блокирует 12-секундный скип Лука в углу)
+            if cur_timer >= 4.5 and (cur_timer - self._last_damage_timer) >= 8.0:
                 if self._anti_afk_penalty_acc > self.anti_afk_max_penalty:
-                    step_pen = max(-0.0025, self.anti_afk_max_penalty - self._anti_afk_penalty_acc)
+                    step_pen = max(-0.004, self.anti_afk_max_penalty - self._anti_afk_penalty_acc)
                     reward += step_pen
                     self._anti_afk_penalty_acc += step_pen
             if 4.5 <= cur_timer <= 75.0:
@@ -174,14 +178,11 @@ if __name__ == "__main__":
     r_idle = rc.compute({"hero_hp": 3, "boss_damage": 0.0})
     assert r_idle == 0.0, f"При winrate < 50% штраф за время должен быть 0, получено {r_idle}"
 
-    # 2. Урон по боссу (8 HP) + парирование (1) + переход фазы
-    r_combat = rc.compute({
-        "hero_hp": 3,
-        "boss_damage": 8.0,
-        "parries": 1,
-        "phase_change": True,
-    })
-    expected = 8.0 * rc.boss_dmg_scale + rc.parry_bonus + rc.phase_bonus_hp3
+    # 2. Урон по боссу (25 HP) + парирование (1) + переход фазы (на следующем тике)
+    r_dmg_step = rc.compute({"hero_hp": 3, "boss_damage": 25.0, "parries": 1, "phase_change": False})
+    r_pt_step = rc.compute({"hero_hp": 3, "boss_damage": 0.0, "parries": 0, "phase_change": True})
+    r_combat = r_dmg_step + r_pt_step
+    expected = 25.0 * rc.boss_dmg_scale + rc.parry_bonus + rc.phase_bonus_hp3
     assert abs(r_combat - expected) < 1e-6, f"Ожидалось {expected}, получено {r_combat}"
 
     # 3. Прогрессивный штраф за потерю HP: 3 -> 2 (-3.0), 2 -> 1 (-5.0)
@@ -200,5 +201,20 @@ if __name__ == "__main__":
     r_fast = rc.compute({"hero_hp": 3})
     assert abs(r_fast - rc.time_pen_value) < 1e-6, f"При winrate >= 50% ожидался штраф времени, получено {r_fast}"
 
+    # 5. Расширенная проверка: унификация штрафов за HP, единый бонус смены фазы +0.80, фильтр скипа и анти-АФК (8.0с)
+    rc.reset()
+    r_u1 = rc.compute({"boss_damage": 0.0, "hero_hp": 2, "phase": 1, "timer": 3.0})
+    r_u2 = rc.compute({"boss_damage": 0.0, "hero_hp": 1, "phase": 1, "timer": 5.0})
+    assert abs(r_u1 - rc.pen_hp3) < 1e-6 and abs(r_u2 - rc.pen_hp3) < 1e-6, f"Штрафы за HP не унифицированы: {r_u1}, {r_u2}"
+    r_skip = rc.compute({"boss_damage": 50.0, "hero_hp": 1, "phase": 2, "phase_change": True, "timer": 6.0})
+    assert abs(r_skip - 0.0) < 1e-6, f"Скип фазы без урона должен давать 0.0 бонуса, получено: {r_skip}"
+    rc.compute({"boss_damage": 25.0, "hero_hp": 1, "phase": 2, "timer": 7.0})
+    r_pt = rc.compute({"boss_damage": 0.0, "hero_hp": 1, "phase": 3, "phase_change": True, "timer": 8.0})
+    assert abs(r_pt - 0.80) < 1e-6, f"После >= 20 HP урона бонус смены фазы должен быть 0.80, получено: {r_pt}"
+    assert rc.is_stagnant(8.0 + 3.5 + 17.9, timeout_sec=18.0) is False, "Пауза +3.5с после смены фазы нарушена"
+    assert rc.is_stagnant(8.0 + 3.5 + 18.1, timeout_sec=18.0) is True, "is_stagnant не сработал после 18с без урона"
+    r_die = rc.compute({"boss_damage": 0.0, "hero_hp": 0, "phase": 2, "episode_done": True, "timer": 28.0})
+    assert abs(r_die - rc.pen_death) < 1e-6, f"Ожидался штраф за смерть {rc.pen_death}, получено {r_die}"
+
     print(f"Боевой тик: +{r_combat:.2f} | Потеря HP (3->2->1): {r_hit1:.1f}, {r_hit2:.1f} | Time penalty (60% WR): {r_fast:.3f}")
-    print("SMOKE-ТЕСТ ПРОЙДЕН УСПЕШНО!")
+    print("РАСШИРЕННЫЙ МОДУЛЬНЫЙ ТЕСТ REWARDS ПРОЙДЕН УСПЕШНО!")

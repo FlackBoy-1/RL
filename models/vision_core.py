@@ -86,12 +86,12 @@ class ImpalaConvSequence(nn.Module):
         x = self.res2(x)
         return x
 class SpatialAttention(nn.Module):
-    """Spatial Softmax (Berkeley RAIL) + Impoola Global Pooling: извлекает координаты (X, Y) и семантику объектов."""
+    """Spatial Softmax (Berkeley RAIL) с обучаемой температурой + Global Pooling: координаты (X, Y) и семантика объектов."""
 
-    def __init__(self, channels: int, num_keypoints: int = 64, temperature: float = 0.35):
+    def __init__(self, channels: int, num_keypoints: int = 64, init_temperature: float = 0.35):
         super().__init__()
         self.num_keypoints = int(num_keypoints)
-        self.temperature = float(temperature)
+        self.log_temperature = nn.Parameter(torch.tensor(float(init_temperature)).log())
         self.kp_conv = nn.Conv2d(channels, self.num_keypoints, kernel_size=1)
         self.coord_norm = nn.LayerNorm(self.num_keypoints * 2)
         self.pool_norm = nn.LayerNorm(channels * 2)
@@ -109,7 +109,8 @@ class SpatialAttention(nn.Module):
 
     def forward(self, feat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         b, _, h, w = feat.shape
-        kp_logits = self.kp_conv(feat).float() / self.temperature
+        temp = self.log_temperature.exp().clamp(0.05, 2.0)
+        kp_logits = self.kp_conv(feat).float() / temp
         probs = torch.softmax(kp_logits.view(b, self.num_keypoints, h * w), dim=-1).view(b, self.num_keypoints, h, w)
 
         grid_x, grid_y = self._get_coord_grids(h, w, feat.device)
@@ -131,9 +132,9 @@ class SpatialAttention(nn.Module):
 
 
 class InverseDynamicsHead(nn.Module):
-    """Предсказание наблюдаемых осей действия [Horizontal(3), Jump(2)] по переходу (z_t, z_{t+1})."""
+    """Предсказание наблюдаемых осей действия [Horizontal(3), Vertical(3), Jump/Shrink(2)] по переходу (z_t, z_{t+1})."""
 
-    def __init__(self, embed_dim: int = 384, action_dims: tuple[int, ...] = (3, 2)):
+    def __init__(self, embed_dim: int = 384, action_dims: tuple[int, ...] = (3, 3, 2)):
         super().__init__()
         self.trunk = nn.Sequential(
             nn.Linear(embed_dim * 2, 256),
@@ -148,32 +149,36 @@ class InverseDynamicsHead(nn.Module):
 
 
 class VisionCore(nn.Module):
-    """Полный энкодер восприятия: (Frames + HUD) -> визуальный z_t (384) + память GRU (256)."""
+    """Полный энкодер восприятия v2.0: (CoordConv Frames + HUD + PrevAction) -> z_t (384) + память GRU (256)."""
 
     def __init__(
         self,
         in_channels: int = 12,
         hud_dim: int = 3,
+        prev_action_dim: int = 12,
         embed_dim: int = 384,
         gru_hidden_dim: int = 256,
-        action_dims: tuple[int, ...] = (3, 2),
+        action_dims: tuple[int, ...] = (3, 3, 2),
+        use_coord: bool = True,
     ):
         super().__init__()
         self.embed_dim = embed_dim
         self.gru_hidden_dim = gru_hidden_dim
+        self.prev_action_dim = int(prev_action_dim)
 
-        # Вход (B, 12, 144, 256) -> 3 даунсэмплинга -> (B, 128, 18, 32) для сохранения мелких снарядов 4x4 px
-        self.seq1 = ImpalaConvSequence(in_channels, 32, use_coord=False)  # -> (B, 32, 72, 128)
-        self.seq2 = ImpalaConvSequence(32, 64, use_coord=False)           # -> (B, 64, 36, 64)
-        self.seq3 = ImpalaConvSequence(64, 128, use_coord=False)          # -> (B, 128, 18, 32)
+        # Вход (B, 12+4, 144, 256) -> 3 даунсэмплинга -> (B, 128, 18, 32) для сохранения мелких снарядов 4x4 px
+        self.seq1 = ImpalaConvSequence(in_channels, 32, use_coord=use_coord)  # -> (B, 32, 72, 128)
+        self.seq2 = ImpalaConvSequence(32, 64, use_coord=False)               # -> (B, 64, 36, 64)
+        self.seq3 = ImpalaConvSequence(64, 128, use_coord=False)              # -> (B, 128, 18, 32)
 
         self.spatial_attn = SpatialAttention(128, num_keypoints=64)
         self.z_norm = nn.LayerNorm(embed_dim)
 
-        # Нормализация мультимодального вектора перед GRU (критично для FP16)
-        self.pre_gru_norm = nn.LayerNorm(embed_dim + hud_dim)
+        # Нормализация мультимодального вектора [z (384), hud (3), prev_action_oh (12)] = 399 перед GRU
+        gru_in_dim = embed_dim + hud_dim + self.prev_action_dim
+        self.pre_gru_norm = nn.LayerNorm(gru_in_dim)
         self.gru = nn.GRU(
-            input_size=embed_dim + hud_dim,
+            input_size=gru_in_dim,
             hidden_size=gru_hidden_dim,
             num_layers=1,
             batch_first=True,
@@ -234,22 +239,35 @@ class VisionCore(nn.Module):
         hud: torch.Tensor,
         hidden: Optional[torch.Tensor] = None,
         burn_in: int = 0,
+        prev_action_oh: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Универсальный проход:
-        - Одиночный шаг Actor: frames (B, 12, 144, 256), hud (B, 3) -> features (B, 256)
-        - Последовательность Learner: frames (B, T, 12, 144, 256), hud (B, T, 3) -> features (B, T, 256).
-          Если burn_in > 0 и включён grad, первые burn_in кадров кодируются без градиентов для экономии ~1.6 ГБ VRAM.
+        Универсальный проход v2.0 с каноническим R2D2 burn-in (h_bi.detach()) и Action Delay Conditioning (prev_action_oh).
         """
         is_seq = frames.ndim == 5
         if is_seq:
             b, t, c, h, w = frames.shape
+            if prev_action_oh is None:
+                prev_action_oh = torch.zeros((b, t, self.prev_action_dim), device=hud.device, dtype=hud.dtype)
             bi = max(0, min(int(burn_in), t - 1))
+            if hidden is None:
+                hidden = self.init_hidden(b, device=hud.device, dtype=hud.dtype)
+
             if bi > 0 and torch.is_grad_enabled():
                 with torch.no_grad():
                     z_bi, attn_bi = self.encode_frames(frames[:, :bi].reshape(b * bi, c, h, w))
+                    z_bi = z_bi.reshape(b, bi, self.embed_dim)
+                    fused_bi = self.pre_gru_norm(torch.cat([z_bi, hud[:, :bi], prev_action_oh[:, :bi]], dim=-1))
+                    gru_bi, h_bi = self.gru(fused_bi, hidden.to(dtype=fused_bi.dtype))
+
+                h_bi_det = h_bi.detach()
                 z_tr, attn_tr = self.encode_frames(frames[:, bi:].reshape(b * (t - bi), c, h, w))
-                z = torch.cat([z_bi.reshape(b, bi, self.embed_dim), z_tr.reshape(b, t - bi, self.embed_dim)], dim=1)
+                z_tr = z_tr.reshape(b, t - bi, self.embed_dim)
+                fused_tr = self.pre_gru_norm(torch.cat([z_tr, hud[:, bi:], prev_action_oh[:, bi:]], dim=-1))
+                gru_tr, next_hidden = self.gru(fused_tr, h_bi_det.to(dtype=fused_tr.dtype))
+
+                gru_out = torch.cat([gru_bi, gru_tr], dim=1)
+                z_out = torch.cat([z_bi, z_tr], dim=1)
                 attn_map = torch.cat(
                     [
                         attn_bi.reshape(b, bi, 1, attn_bi.shape[-2], attn_bi.shape[-1]),
@@ -259,25 +277,20 @@ class VisionCore(nn.Module):
                 )
             else:
                 z_flat, attn_flat = self.encode_frames(frames.reshape(b * t, c, h, w))
-                z = z_flat.reshape(b, t, self.embed_dim)
+                z_out = z_flat.reshape(b, t, self.embed_dim)
                 attn_map = attn_flat.reshape(b, t, 1, attn_flat.shape[-2], attn_flat.shape[-1])
-            fused = self.pre_gru_norm(torch.cat([z, hud], dim=-1))
+                fused = self.pre_gru_norm(torch.cat([z_out, hud, prev_action_oh], dim=-1))
+                gru_out, next_hidden = self.gru(fused, hidden.to(dtype=fused.dtype))
         else:
             b = frames.shape[0]
-            z, attn_map = self.encode_frames(frames)
-            fused = self.pre_gru_norm(torch.cat([z, hud], dim=-1)).unsqueeze(1)  # (B, 1, 515)
-
-        if hidden is None:
-            hidden = self.init_hidden(b, device=fused.device, dtype=fused.dtype)
-
-        # В BF16 диапазон чисел равен FP32 (риска NaN нет), поэтому GRU работает нативно на Tensor Cores
-        gru_out, next_hidden = self.gru(fused, hidden.to(dtype=fused.dtype))
-
-        if not is_seq:
-            gru_out = gru_out.squeeze(1)  # (B, 256)
-            z_out = z
-        else:
-            z_out = z
+            if prev_action_oh is None:
+                prev_action_oh = torch.zeros((b, self.prev_action_dim), device=hud.device, dtype=hud.dtype)
+            if hidden is None:
+                hidden = self.init_hidden(b, device=hud.device, dtype=hud.dtype)
+            z_out, attn_map = self.encode_frames(frames)
+            fused = self.pre_gru_norm(torch.cat([z_out, hud, prev_action_oh], dim=-1)).unsqueeze(1)
+            gru_out, next_hidden = self.gru(fused, hidden.to(dtype=fused.dtype))
+            gru_out = gru_out.squeeze(1)
 
         return gru_out, next_hidden, z_out, attn_map
 
@@ -324,7 +337,7 @@ if __name__ == "__main__":
         inv_logits = model.inverse_dynamics(z_seq[:, 0], z_seq[:, 1])
 
     assert feat_seq.shape == (4, 8, 256) and not torch.isnan(feat_seq).any()
-    assert len(inv_logits) == 2 and [l.shape[1] for l in inv_logits] == [3, 2]
+    assert len(inv_logits) == 3 and [l.shape[1] for l in inv_logits] == [3, 3, 2]
 
     print(f"Инференс 1 шага (FP16 на {device}): {avg_ms:.2f} мс | Выход GRU: {tuple(feat.shape)} | Attn: {tuple(attn.shape)}")
     print("SMOKE-ТЕСТ ПРОЙДЕН УСПЕШНО!")

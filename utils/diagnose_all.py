@@ -120,7 +120,7 @@ def test_death_to_combat_window(config_path: str = "config.yaml", runs: int = 3)
     env = CupheadEnv(config_path=config_path, mode="train")
     total_windows = []
     try:
-        env.reset(options={"attempt": 0})
+        env.reset(options={"attempt": 1})
         for r in range(1, runs + 1):
             env.set_time_scale(1.0)
             done = False
@@ -170,25 +170,27 @@ def test_actor_and_learner_benchmark(config_path: str = "config.yaml", target_wi
     jpeg_q = int(cfg.get_nested("buffer", "jpeg_quality") or 85)
 
     trainer = RecurrentSACTrainer(config_path)
-    buf = SequenceReplayBuffer(capacity=2000, seq_len=seq_len, jpeg_quality=jpeg_q)
+    buf = SequenceReplayBuffer(capacity=2000, seq_len=seq_len, n_step=n_step, jpeg_quality=jpeg_q)
 
     # 3.1 Замер скорости CPU Actor (как в бою на 20 Hz)
     cpu_enc = copy.deepcopy(trainer.encoder).cpu().float().eval()
     cpu_act = copy.deepcopy(trainer.actor).cpu().float().eval()
     f_cpu = torch.randint(0, 256, (1, 12, 144, 256), dtype=torch.uint8)
     h_cpu = torch.tensor([[1.0, 0.4, 1.0]], dtype=torch.float32)
+    pa_cpu = torch.zeros((1, 12), dtype=torch.float32)
+    ph_cpu = torch.tensor([[1]], dtype=torch.long)
     hid_cpu = cpu_enc.init_hidden(1, torch.device("cpu"))
 
     with torch.inference_mode():
         for _ in range(5):
-            feat_c, hid_cpu, _, _ = cpu_enc(f_cpu, h_cpu, hid_cpu)
-            _ = cpu_act.sample(feat_c, level_mode="Level", deterministic=False)
+            feat_c, hid_cpu, _, _ = cpu_enc(f_cpu, h_cpu, hid_cpu, prev_action_oh=pa_cpu)
+            _ = cpu_act.sample(feat_c, level_mode="Level", deterministic=False, phase_ids=ph_cpu)
 
         actor_ms = []
         for _ in range(40):
             t0 = time.perf_counter()
-            feat_c, hid_cpu, _, _ = cpu_enc(f_cpu, h_cpu, hid_cpu)
-            _ = cpu_act.sample(feat_c, level_mode="Level", deterministic=False)
+            feat_c, hid_cpu, _, _ = cpu_enc(f_cpu, h_cpu, hid_cpu, prev_action_oh=pa_cpu)
+            _ = cpu_act.sample(feat_c, level_mode="Level", deterministic=False, phase_ids=ph_cpu)
             actor_ms.append((time.perf_counter() - t0) * 1000.0)
 
     print(f"CPU Actor (threads=4): p50 = {np.percentile(actor_ms, 50):.2f} мс | p95 = {np.percentile(actor_ms, 95):.2f} мс (бюджет 20 Hz = 50.0 мс)")
@@ -255,17 +257,17 @@ def test_actor_and_learner_benchmark(config_path: str = "config.yaml", target_wi
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 def test_cuda_events_breakdown(config_path: str = "config.yaml") -> None:
-    """4. Поэтапный профилировщик ядер CUDA (torch.cuda.Event) на актуальных B и T из config.yaml."""
+    """4. Поэтапный профилировщик ядер CUDA (torch.cuda.Event) на актуальных B и T_span из config.yaml (v2.0)."""
     if not torch.cuda.is_available():
         print("CUDA недоступна, пропуск теста.")
         return
 
     trainer = RecurrentSACTrainer(config_path)
     B = trainer.batch_size
-    T = trainer.seq_len
+    T = trainer.seq_len + trainer.n_step
 
     print("\n" + "=" * 76)
-    print(f"[ТЕСТ 4] ПОЭТАПНЫЙ ПРОФИЛИРОВЩИК ЯДЕР GPU (CUDA EVENTS, B={B}, T={T}, n_step={trainer.n_step})")
+    print(f"[ТЕСТ 4] ПОЭТАПНЫЙ ПРОФИЛИРОВЩИК ЯДЕР GPU (CUDA EVENTS v2.0, B={B}, T_span={T}, n_step={trainer.n_step})")
     print("=" * 76)
 
     batch = {
@@ -273,6 +275,7 @@ def test_cuda_events_breakdown(config_path: str = "config.yaml") -> None:
         "hud": np.random.rand(B, T, 3).astype(np.float32),
         "next_hud": np.random.rand(B, T, 3).astype(np.float32),
         "actions": np.random.randint(0, 2, size=(B, T, 4), dtype=np.int64),
+        "prev_actions": np.random.randint(0, 2, size=(B, T, 4), dtype=np.int64),
         "rewards": np.random.randn(B, T, 1).astype(np.float32),
         "dones": np.zeros((B, T, 1), dtype=np.float32),
         "phase_ids": np.ones((B, T, 1), dtype=np.int64),
@@ -292,9 +295,12 @@ def test_cuda_events_breakdown(config_path: str = "config.yaml") -> None:
     hud = torch.from_numpy(batch["hud"]).to(trainer.device, non_blocking=True)
     next_hud = torch.from_numpy(batch["next_hud"]).to(trainer.device, non_blocking=True)
     actions = torch.from_numpy(batch["actions"]).to(trainer.device, non_blocking=True)
+    prev_actions = torch.from_numpy(batch["prev_actions"]).to(trainer.device, non_blocking=True)
     rewards = torch.from_numpy(batch["rewards"]).to(trainer.device, non_blocking=True)
     dones = torch.from_numpy(batch["dones"]).to(trainer.device, non_blocking=True)
     phase_ids = torch.from_numpy(batch["phase_ids"]).to(trainer.device, non_blocking=True)
+    prev_action_oh = trainer.critic.encode_actions(prev_actions, level_mode="Level")
+    next_prev_action_oh = trainer.critic.encode_actions(actions, level_mode="Level")
     events["h2d"][1].record()
 
     # 2. Augment + Unfold
@@ -308,73 +314,75 @@ def test_cuda_events_breakdown(config_path: str = "config.yaml") -> None:
     del unfolded
     events["augment_unfold"][1].record()
 
-    bi = min(trainer.burn_in, T - 2)
+    bi = min(trainer.burn_in, max(1, T // 4))
+    train_end = T - trainer.n_step
+    t_train = train_end - bi
     bi_target = min(2, bi)
     t_offset = bi - bi_target
-    act_train, rew_train, done_train = actions[:, bi:], rewards[:, bi:], dones[:, bi:]
-    phase_train = phase_ids[:, bi:]
-    step_alpha_heads = trainer._get_step_alpha_heads(phase_train, B, rew_train.shape[1], 4)
+
+    act_train = actions[:, bi:train_end]
+    rew_boot = rewards[:, bi:T]
+    done_boot = dones[:, bi:T]
+    phase_train = phase_ids[:, bi:train_end]
+    phase_boot = phase_ids[:, bi:T]
+    step_alpha_boot = trainer._get_step_alpha_heads(phase_boot, B, rew_boot.shape[1], 4)
+    step_alpha_heads = step_alpha_boot[:, :t_train]
 
     # 3. Target Encoder
     events["target_enc"][0].record()
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=trainer._amp_dtype, enabled=trainer._use_amp):
-        all_next_feat, _, _, _ = trainer.target_encoder(next_frames[:, t_offset:], next_hud[:, t_offset:], None)
+        all_next_feat, _, _, _ = trainer.target_encoder(
+            next_frames[:, t_offset:], next_hud[:, t_offset:], None, prev_action_oh=next_prev_action_oh[:, t_offset:]
+        )
         next_feat = all_next_feat[:, bi_target:]
     del next_frames
     events["target_enc"][1].record()
 
-    # 4. Bellman n-step Target
+    # 4. Bellman n-step Target (честный 12-шаговый горизонт без обрезания)
     events["bellman_nstep"][0].record()
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=trainer._amp_dtype, enabled=trainer._use_amp):
         next_q_denorm, _, next_head_ents = trainer._compute_expected_q_and_entropy(
-            next_feat, trainer.target_critic, level_mode="Level", use_denorm=True
+            next_feat, trainer.target_critic, level_mode="Level", use_denorm=True, phase_ids=phase_boot
         )
-        next_q_clamped = torch.clamp(next_q_denorm, -50.0, 150.0)
-        ent_bonus_next = (step_alpha_heads * next_head_ents).sum(dim=-1, keepdim=True)
+        next_q_clamped = torch.clamp(next_q_denorm, -15.0, 25.0)
+        ent_bonus_next = (step_alpha_boot * next_head_ents).sum(dim=-1, keepdim=True)
         v_next = next_q_clamped + ent_bonus_next
 
-        n_st = min(trainer.n_step, rew_train.shape[1])
-        t_train = rew_train.shape[1]
-        pad_len = n_st - 1
-        rew_pad = F.pad(rew_train.squeeze(-1), (0, pad_len), value=0.0)
-        done_pad = F.pad(done_train.squeeze(-1), (0, pad_len), value=1.0)
-        v_pad = F.pad(v_next.squeeze(-1), (0, pad_len), value=0.0)
-
-        rew_win = rew_pad.unfold(1, n_st, 1)
-        done_win = done_pad.unfold(1, n_st, 1)
-        v_win = v_pad.unfold(1, n_st, 1)
+        n_st = trainer.n_step
+        rew_win = rew_boot.squeeze(-1).unfold(1, n_st, 1)[:, :t_train]
+        done_win = done_boot.squeeze(-1).unfold(1, n_st, 1)[:, :t_train]
+        v_win = v_next.squeeze(-1).unfold(1, n_st, 1)[:, :t_train]
 
         alive_steps = 1.0 - done_win
         alive_before = torch.cumprod(
             torch.cat([torch.ones_like(alive_steps[..., :1]), alive_steps[..., :-1]], dim=-1),
             dim=-1,
         )
-        discounts = (trainer.gamma ** torch.arange(n_st, device=trainer.device, dtype=rew_train.dtype)).view(1, 1, n_st)
+        discounts = (trainer.gamma ** torch.arange(n_st, device=trainer.device, dtype=rew_boot.dtype)).view(1, 1, n_st)
         acc_r = (rew_win * alive_before * discounts).sum(dim=-1, keepdim=True)
 
-        step_indices = torch.arange(t_train, device=trainer.device).unsqueeze(1) + torch.arange(n_st, device=trainer.device).unsqueeze(0)
-        valid_lens = (step_indices < t_train).sum(dim=-1)
-        last_col = (valid_lens - 1).view(1, t_train, 1).expand(B, t_train, 1)
-
-        alive_after_last = torch.gather(alive_before * alive_steps, -1, last_col)
-        v_last = torch.gather(v_win, -1, last_col)
-        disc_last = (trainer.gamma ** valid_lens.to(dtype=rew_train.dtype)).view(1, t_train, 1)
+        alive_after_last = (alive_before[..., -1] * alive_steps[..., -1]).unsqueeze(-1)
+        v_last = v_win[..., -1].unsqueeze(-1)
+        disc_last = float(trainer.gamma ** n_st)
         y_target = acc_r + disc_last * alive_after_last * v_last
 
-    y_norm_q1 = trainer.critic.q1_head.normalize(y_target.float())
-    y_norm_q2 = trainer.critic.q2_head.normalize(y_target.float())
+    y_norm_q1, y_norm_q2 = trainer.critic.normalize_targets(y_target, phase_train, level_mode="Level")
     events["bellman_nstep"][1].record()
-    # 5. Online Encoder + Critic Forward
+
+    # 5. Online Encoder + Critic Forward (v2.0: 3 оси IDM + prev_action_oh)
     events["online_enc_critic"][0].record()
     with torch.amp.autocast("cuda", dtype=trainer._amp_dtype, enabled=trainer._use_amp):
-        all_feat, _, all_z_emb, _ = trainer.encoder(frames, hud, None, burn_in=bi)
+        all_feat, _, all_z_emb, _ = trainer.encoder(
+            frames[:, :train_end], hud[:, :train_end], None, burn_in=bi, prev_action_oh=prev_action_oh[:, :train_end]
+        )
         feat, z_emb = all_feat[:, bi:], all_z_emb[:, bi:]
-        q1_pred, q2_pred = trainer.critic(feat, act_train, level_mode="Level")
+        q1_pred, q2_pred = trainer.critic(feat, act_train, level_mode="Level", phase_ids=phase_train)
         critic_loss = F.smooth_l1_loss(q1_pred.float(), y_norm_q1, beta=1.0) + F.smooth_l1_loss(q2_pred.float(), y_norm_q2, beta=1.0)
         inv_logits = trainer.encoder.inverse_dynamics(z_emb[:, :-1], z_emb[:, 1:])
         loss_h = F.cross_entropy(inv_logits[0].reshape(-1, 3).float(), act_train[:, :-1, 0].reshape(-1).long())
-        loss_j = F.cross_entropy(inv_logits[1].reshape(-1, 2).float(), act_train[:, :-1, 2].reshape(-1).long())
-        inv_loss = 0.5 * (loss_h + loss_j)
+        loss_v = F.cross_entropy(inv_logits[1].reshape(-1, 3).float(), act_train[:, :-1, 1].reshape(-1).long())
+        loss_j = F.cross_entropy(inv_logits[2].reshape(-1, 2).float(), act_train[:, :-1, 2].reshape(-1).long())
+        inv_loss = (loss_h + loss_v + loss_j) / 3.0
         total_loss = critic_loss + trainer.inv_dyn_weight * inv_loss
     del frames
     events["online_enc_critic"][1].record()
@@ -390,11 +398,14 @@ def test_cuda_events_breakdown(config_path: str = "config.yaml") -> None:
     trainer.critic_opt.step()
     events["backward_critic"][1].record()
 
-    # 7. Actor + Alpha
+    # 7. Actor + Alpha (пофазная PopArt sigma)
     events["actor_alpha"][0].record()
+    phase_sigma = trainer.critic.get_phase_sigma(phase_train, level_mode="Level")
     with torch.amp.autocast("cuda", dtype=trainer._amp_dtype, enabled=trainer._use_amp):
-        q_pi_norm, _, head_ents = trainer._compute_expected_q_and_entropy(feat.detach(), trainer.critic, "Level", False)
-        ent_bonus_pi = (step_alpha_heads * head_ents).sum(dim=-1, keepdim=True)
+        q_pi_norm, _, head_ents = trainer._compute_expected_q_and_entropy(
+            feat.detach(), trainer.critic, "Level", False, phase_ids=phase_train
+        )
+        ent_bonus_pi = (step_alpha_heads * head_ents).sum(dim=-1, keepdim=True) / phase_sigma
         actor_loss = -(trainer.q_actor_weight * q_pi_norm + ent_bonus_pi).mean()
     trainer.actor_opt.zero_grad(set_to_none=True)
     actor_loss.backward()

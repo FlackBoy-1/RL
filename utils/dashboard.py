@@ -173,7 +173,7 @@ def _fetch_run_bundle(
             surv_col = "survival_sec" if "survival_sec" in cols else "0.0"
             ent_col = "entropy" if "entropy" in cols else "0.0"
             b_filt = "AND COALESCE(branch_id, 1) = ?" if "branch_id" in cols else ""
-            params: tuple[Any, ...] = (int(branch_id), int(max_points)) if b_filt else (int(max_points),)
+            b_p: tuple[Any, ...] = (int(branch_id),) if b_filt else ()
             rows = conn.execute(
                 f"""
                 SELECT id, episode, total_steps, won, winrate, boss_hp_left, phase_reached, reward,
@@ -183,11 +183,9 @@ def _fetch_run_bundle(
                 FROM episodes
                 WHERE mode = 'train' {b_filt}
                 ORDER BY id ASC
-                LIMIT ?
                 """,
-                params,
+                b_p,
             ).fetchall()
-            b_p: tuple[Any, ...] = (int(branch_id),) if b_filt else ()
             best_dmg_row = conn.execute(
                 f"SELECT MAX(100.0 - boss_hp_left) FROM episodes WHERE mode = 'train' {b_filt}", b_p
             ).fetchone()
@@ -290,30 +288,39 @@ def _fetch_run_bundle(
         p_idx = max(1, min(3, int(ph or 1)))
         phase_deaths[p_idx] += int(cnt)
 
+    def _decimate(arr: list[float], limit: int = 1800) -> list[float]:
+        n = len(arr)
+        if n <= limit:
+            return arr
+        step = n / float(limit - 1)
+        out = [arr[int(i * step)] for i in range(limit - 1)]
+        out.append(arr[-1])
+        return out
+
     return {
         "max_row_id": int(asc[-1][0]),
         "latest": asc[-1],
-        "episodes": episodes,
-        "damages": damages,
-        "dmg_ma": dmg_ma,
-        "dmg_up": dmg_up,
-        "dmg_lo": dmg_lo,
-        "survivals": survivals,
-        "surv_ema": surv_ema,
-        "winrates": winrates,
-        "ph1_wrs": ph1_wrs,
-        "ph2_wrs": ph2_wrs,
-        "ph3_wrs": ph3_wrs,
+        "episodes": _decimate(episodes),
+        "damages": _decimate(damages),
+        "dmg_ma": _decimate(dmg_ma),
+        "dmg_up": _decimate(dmg_up),
+        "dmg_lo": _decimate(dmg_lo),
+        "survivals": _decimate(survivals),
+        "surv_ema": _decimate(surv_ema),
+        "winrates": _decimate(winrates),
+        "ph1_wrs": _decimate(ph1_wrs),
+        "ph2_wrs": _decimate(ph2_wrs),
+        "ph3_wrs": _decimate(ph3_wrs),
         "phase_clear_pcts": {1: ph1_wrs[-1], 2: ph2_wrs[-1], 3: ph3_wrs[-1]},
-        "loss_episodes": loss_eps,
-        "critic_losses": c_losses,
-        "crt_ema": crt_ema,
-        "actor_losses": a_losses,
-        "act_ema": act_ema,
-        "inv_losses": i_losses,
-        "inv_ema": inv_ema,
-        "entropies": entropies,
-        "ent_ema": ent_ema,
+        "loss_episodes": _decimate(loss_eps),
+        "critic_losses": _decimate(c_losses),
+        "crt_ema": _decimate(crt_ema),
+        "actor_losses": _decimate(a_losses),
+        "act_ema": _decimate(act_ema),
+        "inv_losses": _decimate(i_losses),
+        "inv_ema": _decimate(inv_ema),
+        "entropies": _decimate(entropies),
+        "ent_ema": _decimate(ent_ema),
         "alpha_eps": a_eps,
         "alpha_1": a1_s,
         "alpha_2": a2_s,
@@ -493,7 +500,7 @@ def _dashboard_process_entry(
             for y_t in ("y_wr", "y_inv", "y_crt", "y_act", "y_alp_sig"):
                 dpg.fit_axis_data(y_t)
             dpg.set_axis_limits("y_dmg", 0, 105)
-            dpg.set_axis_limits("y_alp", 0.0, 0.0085)
+            dpg.fit_axis_data("y_alp")
 
         # Верхний тулбар: [Сохранить PNG] + [Сбросить зум] + [Сравнить с прогоном]
         run_labels = [it[0] for it in runs_catalog] or ["default"]
@@ -614,7 +621,7 @@ def _dashboard_process_entry(
                         dpg.add_plot_legend(location=dpg.mvPlot_Location_NorthWest)
                         dpg.add_plot_axis(dpg.mvXAxis, label="Попытка", tag="x_alp")
                         with dpg.plot_axis(dpg.mvYAxis, label="Alpha", tag="y_alp"):
-                            dpg.set_axis_limits("y_alp", 0.0, 0.0085)
+                            dpg.set_axis_limits("y_alp", 0.0, 0.012)
                             for t_id, lbl, th in [
                                 ("s_a1", "[A] Alpha Ph1", th_ph1),
                                 ("s_a2", "[A] Alpha Ph2", th_cyan),
@@ -718,15 +725,15 @@ def _dashboard_process_entry(
                         callback=lambda s, a: state.update({"selected_run_lbl": a, "force_refresh": True}),
                     )
                     dpg.add_spacer(height=4)
-                    cur_max_spd = float(hot_cfg.get_nested("hardware_guard", "time_scale_control", "max_multiplier") or 1.0)
+                    cur_max_spd = min(2.0, float(hot_cfg.get_nested("hardware_guard", "time_scale_control", "max_multiplier") or 1.0))
                     dpg.add_text("Потолок авто-разгона:")
                     dpg.add_slider_float(
                         default_value=cur_max_spd,
                         min_value=1.0,
-                        max_value=8.0,
+                        max_value=2.0,
                         format="%.1fx",
                         width=280,
-                        callback=lambda s, a: hot_cfg.set("hardware_guard.time_scale_control.max_multiplier", round(float(a), 1)),
+                        callback=lambda s, a: hot_cfg.set("hardware_guard.time_scale_control.max_multiplier", round(min(2.0, float(a)), 1)),
                     )
                     dpg.add_spacer(height=4)
                     dpg.add_text("Окно EMA сглаживания:")
@@ -835,7 +842,7 @@ def _dashboard_process_entry(
                 pcp = md["phase_clear_pcts"]
 
                 anc_tags = [
-                    f"Ph{p}:{'Pro+' if pcp[p] >= 80.0 else ('Base' if pcp[p] >= 65.0 else '—')}"
+                    f"Ph{p}:{'Feat' if pcp[p] >= 75.0 else '—'}"
                     for p in (1, 2, 3)
                 ]
                 dpg.set_value("kpi_wr_dmg", f"WR:{wr * 100:.0f}% | Max:{md['best_dmg']:.1f}%")
@@ -971,6 +978,12 @@ def _dashboard_process_entry(
                             dpg.set_axis_limits(ax_t, arr[0], arr[-1])
                     for y_t in ("y_wr", "y_inv", "y_crt", "y_act", "y_alp_sig"):
                         dpg.fit_axis_data(y_t)
+                    max_a_val = max(
+                        max(md["alpha_1"], default=0.0),
+                        max(md["alpha_2"], default=0.0),
+                        max(md["alpha_3"], default=0.0),
+                    )
+                    dpg.set_axis_limits("y_alp", 0.0, max(0.012, max_a_val * 1.15))
             if md is not None:
                 state["cmp_cache"] = cd
 

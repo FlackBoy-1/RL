@@ -89,7 +89,9 @@ class CupheadEnv(gym.Env):
         self.host: str = str(env_cfg.get("bridge_host", "127.0.0.1"))
         self.port: int = int(env_cfg.get("bridge_port", 5000))
         sticky_enabled = bool(act_cfg.get("enabled", True))
-        self.sticky_prob: float = float(act_cfg.get("horizontal_probability", 0.06)) if sticky_enabled else 0.0
+        self.sticky_prob: float = float(act_cfg.get("horizontal_probability", 0.0)) if sticky_enabled else 0.0
+        if hasattr(self, "actuator"):
+            self.actuator.sticky_prob = self.sticky_prob
         # Минимум 2800 шагов (~140 сек на 20 Hz), чтобы не обрывать долгие 3-фазные бои по таймауту
         self.max_episode_steps: int = max(2800, int(env_cfg.get("max_episode_steps", 2800)))
         self.step_interval_sec: float = 1.0 / float(env_cfg.get("target_step_hz", 30.0))
@@ -248,8 +250,13 @@ class CupheadEnv(gym.Env):
         terminated = bool(tel.get("episode_done", False)) or manual_exit or attempt_changed
         won = bool(tel.get("episode_won", False)) and not manual_exit
         cur_ep_timer = float(tel.get("timer", tel.get("episode_timer", 0.0)))
+        cur_ph_lim = max(1, min(3, int(tel.get("phase", 1))))
+        if cur_ph_lim >= 3:
+            eff_max_steps = self.max_episode_steps
+        else:
+            eff_max_steps = min(self.max_episode_steps, int(round((self.max_episode_steps / 3.0) * 1.10 * cur_ph_lim)))
         stagnant_trunc = (not self.mock_mode) and self.rewards.is_stagnant(cur_ep_timer, timeout_sec=18.0)
-        truncated = (not terminated) and ((self._step_count >= self.max_episode_steps) or stagnant_trunc)
+        truncated = (not terminated) and ((self._step_count >= eff_max_steps) or stagnant_trunc)
 
         if terminated:
             self.rewards.record_episode_result(won)

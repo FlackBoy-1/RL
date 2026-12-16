@@ -231,12 +231,23 @@ class HotConfig:
                 obj[parts[-1]] = value
                 self._updated_flag = True
                 if persist and os.path.exists(self.config_path):
+                    tmp_path = None
                     try:
-                        with open(self.config_path, "w", encoding="utf-8") as f:
+                        cfg_dir = os.path.dirname(self.config_path)
+                        fd, tmp_path = tempfile.mkstemp(prefix=".cfg_tmp_", suffix=".yaml", dir=cfg_dir)
+                        with os.fdopen(fd, "w", encoding="utf-8") as f:
                             yaml.safe_dump(self._config, f, allow_unicode=True, sort_keys=False)
+                        os.replace(tmp_path, self.config_path)
+                        tmp_path = None
                         self._prev_mtime = os.path.getmtime(self.config_path)
                     except Exception as e:
                         print(f"[HotConfig] Не удалось сохранить {self.config_path}: {e}")
+                    finally:
+                        if tmp_path and os.path.exists(tmp_path):
+                            try:
+                                os.remove(tmp_path)
+                            except Exception:
+                                pass
                 self._notify_callbacks("manual_set", self._config)
 
     def get_config(self) -> Dict[str, Any]:

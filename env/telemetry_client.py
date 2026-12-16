@@ -34,11 +34,15 @@ class TelemetryClient:
         return self.writer is not None and not self.writer.is_closing()
 
     async def connect(self) -> bool:
-        """Подключение к BridgeServer с отправкой handshake."""
+        """Подключение к BridgeServer с отправкой handshake и отключением алгоритма Нейгла."""
         try:
+            import socket
             self.reader, self.writer = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.port), timeout=2.0
             )
+            sock = self.writer.get_extra_info("socket")
+            if sock is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             await self._send_raw({"type": "init", "version": 1})
             return True
         except Exception as e:

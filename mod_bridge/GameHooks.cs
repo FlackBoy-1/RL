@@ -232,6 +232,37 @@ namespace CupheadRLBridge
                 {
                     Plugin.State.BossHpMax = lvl.timeline.health;
                     Plugin.State.BossHpCurrent = Mathf.Max(0f, lvl.timeline.health - lvl.timeline.damage);
+
+                    int totalPhases = (lvl.timeline.events != null ? lvl.timeline.events.Count : 0) + 1;
+                    Plugin.State.BossPhaseTotal = totalPhases;
+                    float hpRatio = Plugin.State.BossHpCurrent / Plugin.State.BossHpMax;
+                    int currentPhase = 1;
+                    float phaseTop = 1.0f;
+                    float phaseBottom = 0.0f;
+                    if (lvl.timeline.events != null && lvl.timeline.events.Count > 0)
+                    {
+                        for (int i = 0; i < lvl.timeline.events.Count; i++)
+                        {
+                            float thresh = lvl.timeline.events[i].percentage;
+                            if (hpRatio <= thresh)
+                            {
+                                currentPhase++;
+                                if (thresh < phaseTop) phaseTop = thresh;
+                            }
+                            else if (thresh > phaseBottom)
+                            {
+                                phaseBottom = thresh;
+                            }
+                        }
+                    }
+                    float phaseSpan = Mathf.Max(0.001f, phaseTop - phaseBottom);
+                    Plugin.State.PhaseHpPercent = Mathf.Clamp(((hpRatio - phaseBottom) / phaseSpan) * 100f, 0f, 100f);
+                    if (currentPhase > Plugin.State.BossPhase)
+                    {
+                        Plugin.State.BossPhase = currentPhase;
+                        Plugin.State.PendingPhaseChange = true;
+                    }
+                }
                 }
 
                 // Защита от ложного срабатывания в первые 0.8с загрузки/анимации входа на арену
@@ -263,4 +294,3 @@ namespace CupheadRLBridge
             }
         }
     }
-}
