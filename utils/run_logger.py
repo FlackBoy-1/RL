@@ -52,20 +52,11 @@ class RunLogger:
 
         self._crossed_alphas: set[float] = set()
         self._last_audit_upd: int = 0
-        self._timeouts_since_audit: int = 0
-        self._total_timeouts: int = 0
-        self._recent_timeouts: list[int] = []
         self.log_event("run_started", {"run_dir": str(self.run_dir), "resume": resume, "seed": seed})
 
     def record_episode_timeout(self, is_timeout: bool) -> None:
-        """Фиксирует завершение эпизода по таймауту для статистики аудита."""
-        val = 1 if is_timeout else 0
-        self._recent_timeouts.append(val)
-        if len(self._recent_timeouts) > 60:
-            self._recent_timeouts.pop(0)
-        if is_timeout:
-            self._timeouts_since_audit += 1
-            self._total_timeouts += 1
+        """Совместимость интерфейса."""
+        pass
 
     def log_event(self, event_type: str, payload: Dict[str, Any]) -> None:
         record = {
@@ -120,19 +111,14 @@ class RunLogger:
             self._last_audit_upd = upd
             triggered_reason = f"periodic_upd_{upd}"
 
-        to_interval = int(self._timeouts_since_audit)
-        self._timeouts_since_audit = 0
-        to_rate_60 = (sum(self._recent_timeouts) / len(self._recent_timeouts) * 100.0) if self._recent_timeouts else 0.0
-
-        br1 = trainer.critic.ground_branches["1"]
-        q1_mu = float(br1.q1_head.mu.item())
-        q1_sig = float(br1.q1_head.sigma.item())
+        popart_sigmas = [
+            round(float(trainer.critic.ground_branches[str(p)].q1_head.sigma.item()), 4)
+            for p in (1, 2, 3)
+        ]
         avg_dmg = float(np.mean(recent_damages[-20:])) if recent_damages else 0.0
         max_dmg = float(np.max(recent_damages)) if recent_damages else 0.0
         avg_surv = float(np.mean(recent_survivals[-20:])) if recent_survivals else 0.0
-        max_surv = float(np.max(recent_survivals)) if recent_survivals else 0.0
 
-        policy_stats: Dict[str, Any] = {}
         policy_by_phase: Dict[int, Dict[str, Any]] = {1: {}, 2: {}, 3: {}}
         q_spread = 0.0
         if sample_batch is not None:
@@ -154,13 +140,9 @@ class RunLogger:
                     feat, _, _, _ = trainer.encoder(frames, hud, None, prev_action_oh=prev_oh)
                     probs_list, _ = trainer.actor.evaluate_probs(feat, level_mode="Level", phase_ids=ph_t)
                     axis_names = ["horiz", "vert", "jump", "spec"]
-                    for name, p in zip(axis_names, probs_list):
-                        arr = p.float().cpu().numpy()
-                        policy_stats[name] = {
-                            "mean": [round(float(x), 3) for x in arr.mean(axis=(0, 1))],
-                            "std": [round(float(x), 3) for x in arr.std(axis=(0, 1))],
-                        }
-                        if ph_np is not None:
+                    if ph_np is not None:
+                        for name, p in zip(axis_names, probs_list):
+                            arr = p.float().cpu().numpy()
                             for ph_i in (1, 2, 3):
                                 mask = (ph_np == ph_i)
                                 if int(mask.sum()) >= 4:
@@ -187,6 +169,13 @@ class RunLogger:
             if trainer.alpha.ndim > 1
             else []
         )
+
+        def _opt_float(key: str) -> Optional[float]:
+            v = last_metrics.get(key)
+            if v is None or np.isnan(float(v)):
+                return None
+            return round(float(v), 5)
+
         self.log_event(
             triggered_reason,
             {
@@ -196,32 +185,31 @@ class RunLogger:
                 "alpha": round(alpha, 5),
                 "alpha_phases": alpha_phases,
                 "alpha_heads_ph1": alpha_heads_ph1,
-                "popart_mu": round(q1_mu, 4),
-                "popart_sigma": round(q1_sig, 4),
+                "popart_sigma_ph": popart_sigmas,
                 "q_batch_spread": round(q_spread, 4),
                 "winrate_pct": round(winrate * 100.0, 2),
                 "phase_clear_rates_pct": {
                     f"ph{ph}": round(float(phase_clear_rates.get(ph, 0.0)) * 100.0, 1)
                     for ph in (1, 2, 3)
                 } if phase_clear_rates else {"ph1": 0.0, "ph2": 0.0, "ph3": 0.0},
+                "success_score_ph": [
+                    round(float(last_metrics.get(f"success_ph{p}", 0.0)), 4) for p in (1, 2, 3)
+                ],
                 "avg_damage_20_pct": round(avg_dmg, 2),
                 "max_damage_pct": round(max_dmg, 2),
                 "avg_survival_20_sec": round(avg_surv, 2),
-                "max_survival_sec": round(max_surv, 2),
-                "timeouts_since_last_audit": to_interval,
-                "total_timeouts": int(self._total_timeouts),
-                "timeout_rate_60_pct": round(to_rate_60, 1),
+                "critic_loss_ph": [_opt_float(f"critic_loss_ph{p}") for p in (1, 2, 3)],
+                "entropy_ph": [_opt_float(f"entropy_ph{p}") for p in (1, 2, 3)],
                 "losses": {
                     k: round(float(v), 5)
                     for k, v in last_metrics.items()
-                    if k not in ("alpha", "alpha_ph1", "alpha_ph2", "alpha_ph3", "popart_sigma", "update_steps")
+                    if k in ("critic_loss", "actor_loss", "inv_loss", "entropy") and not np.isnan(float(v))
                 },
                 "weight_norms": {
                     "encoder": round(self._param_norm(trainer.encoder), 3),
                     "actor": round(self._param_norm(trainer.actor), 3),
                     "critic": round(self._param_norm(trainer.critic), 3),
                 },
-                "policy_distribution": policy_stats,
                 "policy_distribution_ph1": policy_by_phase[1],
                 "policy_distribution_ph2": policy_by_phase[2],
                 "policy_distribution_ph3": policy_by_phase[3],
@@ -279,10 +267,10 @@ if __name__ == "__main__":
         )
         lines = [json.loads(line) for line in logger.audit_path.read_text(encoding="utf-8").splitlines()]
         audit_rec = lines[-1]
-        assert set(audit_rec["policy_distribution"].keys()) == {"horiz", "vert", "jump", "spec"}, "Не записаны все 4 оси кнопок!"
         for ph_k in ("policy_distribution_ph1", "policy_distribution_ph2", "policy_distribution_ph3"):
             assert set(audit_rec[ph_k].keys()) == {"horiz", "vert", "jump", "spec"}, f"Пустая статистика кнопок в {ph_k}!"
+        assert len(audit_rec["critic_loss_ph"]) == 3 and len(audit_rec["entropy_ph"]) == 3
+        assert len(audit_rec["popart_sigma_ph"]) == 3 and len(audit_rec["success_score_ph"]) == 3
         assert audit_rec["q_batch_spread"] > 0.0, f"q_batch_spread не рассчитан: {audit_rec['q_batch_spread']}"
-        assert audit_rec["timeouts_since_last_audit"] == 1 and audit_rec["total_timeouts"] == 1
-        print(f"Проверены оси кнопок (Ph1/2/3), q_batch_spread={audit_rec['q_batch_spread']:.4f}, таймауты={audit_rec['total_timeouts']}")
+        print(f"Проверены пофазные метрики (Ph1/2/3), q_batch_spread={audit_rec['q_batch_spread']:.4f}")
         print("РАСШИРЕННЫЙ МОДУЛЬНЫЙ ТЕСТ RUN_LOGGER ПРОЙДЕН УСПЕШНО!")

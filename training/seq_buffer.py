@@ -57,6 +57,12 @@ class SequenceReplayBuffer:
         self.allow_growth: bool = True
         self._decode_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="JpegDecode")
         self._cur_ep_indices: list[int] = []
+        self._mastered_phases: set[int] = set()
+
+    def set_mastered_phases(self, phases: Sequence[int]) -> None:
+        """Обновляет множество уже освоенных фаз, исключаемых из приоритетного подмешивания."""
+        with self._lock:
+            self._mastered_phases = {int(p) for p in phases}
 
     def _encode_jpeg(self, rgb_frame: np.ndarray) -> bytes:
         arr = np.ascontiguousarray(rgb_frame, dtype=np.uint8)
@@ -215,6 +221,14 @@ class SequenceReplayBuffer:
             if self._size < t_len + self.stack_size + 2:
                 raise RuntimeError(f"Недостаточно шагов в буфере для сэмплирования: {self._size}")
 
+            active_ph = self._phase_ids[: self._size]
+            rare_phases = {
+                p
+                for p in (1, 2, 3)
+                if p not in self._mastered_phases
+                and 0.01 <= (float((active_ph == p).sum()) / max(1.0, float(self._size))) < 0.25
+            }
+            rare_starts: list[tuple[float, int]] = []
             combat_starts: list[int] = []
             any_starts: list[int] = []
             max_tries = batch_size * 220
@@ -228,12 +242,16 @@ class SequenceReplayBuffer:
                     continue
                 end_pos = cand + t_len
                 if end_pos <= self._size:
-                    seg_abs_rew = float(np.abs(self._rewards[cand:end_pos]).sum())
+                    seg_rew = self._rewards[cand:end_pos]
+                    seg_abs_rew = float(np.abs(seg_rew).sum())
                     has_terminal = bool(self._dones[cand:end_pos].any())
+                    seg_ph = self._phase_ids[cand:end_pos]
                 else:
                     idxs = (np.arange(t_len) + cand) % self._size
-                    seg_abs_rew = float(np.abs(self._rewards[idxs]).sum())
+                    seg_rew = self._rewards[idxs]
+                    seg_abs_rew = float(np.abs(seg_rew).sum())
                     has_terminal = bool(self._dones[idxs].any())
+                    seg_ph = self._phase_ids[idxs]
 
                 any_starts.append(cand)
 
@@ -241,16 +259,34 @@ class SequenceReplayBuffer:
                 freshness_prob = max(0.15, 1.0 - (age_steps / max(1.0, float(self._size))) * 0.85)
                 if float(self._rng.random()) > freshness_prob:
                     continue
+                if rare_phases:
+                    matched_rps = [rp for rp in rare_phases if int((seg_ph == rp).sum()) >= 10]
+                    if matched_rps:
+                        rare_mask = np.isin(seg_ph, matched_rps)
+                        rare_rew = float(seg_rew[rare_mask].sum())
+                        rare_starts.append((rare_rew, cand))
                 if seg_abs_rew > 0.05 or has_terminal:
                     combat_starts.append(cand)
-                if len(combat_starts) >= batch_size and len(any_starts) >= batch_size:
+                if (
+                    len(combat_starts) >= batch_size
+                    and len(any_starts) >= batch_size
+                    and (not rare_phases or len(rare_starts) >= 10)
+                ):
                     break
 
             if not any_starts:
                 raise RuntimeError("Не удалось найти непрерывную последовательность без разрыва эпизода.")
 
+            if batch_size >= 6 and rare_starts:
+                rare_starts.sort(key=lambda x: x[0], reverse=True)
+                ranked_rare = [c for _, c in rare_starts]
+                valid_starts.append(ranked_rare[0])
+                if len(ranked_rare) > 1:
+                    pick = int(self._rng.integers(1, len(ranked_rare)))
+                    valid_starts.append(ranked_rare[pick])
+
             target_combat = max(2, batch_size // 2)
-            chosen_combat = combat_starts[:target_combat]
+            chosen_combat = [c for c in combat_starts if c not in valid_starts][:target_combat]
             valid_starts.extend(chosen_combat)
 
             valid_set = set(valid_starts)

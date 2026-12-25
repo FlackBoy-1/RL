@@ -17,6 +17,8 @@ namespace CupheadRLBridge
             Plugin.State.PendingDamageTaken = 0;
             Plugin.State.PendingParries = 0;
             Plugin.State.PendingPhaseChange = false;
+            Plugin.State.RawBossPhase = 1;
+            Plugin.State.PhaseTransitionTimer = 0f;
             Plugin.State.BossHpCurrent = 0f;
             Plugin.State.BossHpMax = 1f;
             Plugin.State.PhaseHpPercent = 100f;
@@ -125,13 +127,20 @@ namespace CupheadRLBridge
                     }
                 }
 
-                float phaseSpan = Mathf.Max(0.001f, phaseTop - phaseBottom);
-                Plugin.State.PhaseHpPercent = Mathf.Clamp(((hpRatio - phaseBottom) / phaseSpan) * 100f, 0f, 100f);
-
-                if (currentPhase > Plugin.State.BossPhase)
+                if (currentPhase > Plugin.State.RawBossPhase)
                 {
-                    Plugin.State.BossPhase = currentPhase;
-                    Plugin.State.PendingPhaseChange = true;
+                    Plugin.State.RawBossPhase = currentPhase;
+                    Plugin.State.PhaseTransitionTimer = 0f;
+                }
+
+                if (Plugin.State.RawBossPhase > Plugin.State.BossPhase)
+                {
+                    Plugin.State.PhaseHpPercent = 0f;
+                }
+                else
+                {
+                    float phaseSpan = Mathf.Max(0.001f, phaseTop - phaseBottom);
+                    Plugin.State.PhaseHpPercent = Mathf.Clamp(((hpRatio - phaseBottom) / phaseSpan) * 100f, 0f, 100f);
                 }
             }
         }
@@ -172,6 +181,8 @@ namespace CupheadRLBridge
                     Plugin.State.PlayerHp = __instance.Health;
                     if (__instance.Health <= 0)
                     {
+                        if (Plugin.State.RawBossPhase > Plugin.State.BossPhase)
+                            Plugin.State.BossPhase = Plugin.State.RawBossPhase;
                         Plugin.State.EpisodeDone = true;
                         Plugin.State.EpisodeWon = false;
                         Plugin.State.EpisodeActive = false;
@@ -255,14 +266,30 @@ namespace CupheadRLBridge
                             }
                         }
                     }
-                    float phaseSpan = Mathf.Max(0.001f, phaseTop - phaseBottom);
-                    Plugin.State.PhaseHpPercent = Mathf.Clamp(((hpRatio - phaseBottom) / phaseSpan) * 100f, 0f, 100f);
-                    if (currentPhase > Plugin.State.BossPhase)
+                    if (currentPhase > Plugin.State.RawBossPhase)
                     {
-                        Plugin.State.BossPhase = currentPhase;
-                        Plugin.State.PendingPhaseChange = true;
+                        Plugin.State.RawBossPhase = currentPhase;
+                        Plugin.State.PhaseTransitionTimer = 0f;
                     }
-                }
+
+                    if (Plugin.State.RawBossPhase > Plugin.State.BossPhase)
+                    {
+                        Plugin.State.PhaseHpPercent = 0f;
+                        Plugin.State.PhaseTransitionTimer += Time.fixedDeltaTime;
+                        if (Plugin.State.PhaseTransitionTimer >= 1.0f)
+                        {
+                            Plugin.State.BossPhase = Plugin.State.RawBossPhase;
+                            Plugin.State.PendingPhaseChange = true;
+                            Plugin.State.PhaseTransitionTimer = 0f;
+                            float phaseSpan = Mathf.Max(0.001f, phaseTop - phaseBottom);
+                            Plugin.State.PhaseHpPercent = Mathf.Clamp(((hpRatio - phaseBottom) / phaseSpan) * 100f, 0f, 100f);
+                        }
+                    }
+                    else
+                    {
+                        float phaseSpan = Mathf.Max(0.001f, phaseTop - phaseBottom);
+                        Plugin.State.PhaseHpPercent = Mathf.Clamp(((hpRatio - phaseBottom) / phaseSpan) * 100f, 0f, 100f);
+                    }
                 }
 
                 // Защита от ложного срабатывания в первые 0.8с загрузки/анимации входа на арену
@@ -271,6 +298,11 @@ namespace CupheadRLBridge
                     bool isDead = (stats != null && stats.Health <= 0);
                     if (lvl.Ending || isDead)
                     {
+                        if (Plugin.State.RawBossPhase > Plugin.State.BossPhase)
+                        {
+                            Plugin.State.BossPhase = Plugin.State.RawBossPhase;
+                            Plugin.State.PendingPhaseChange = true;
+                        }
                         if (!Plugin.State.EpisodeDone)
                             GameControl.EpisodeDoneSinceRealtime = Time.realtimeSinceStartup;
                         Plugin.State.EpisodeDone = true;
@@ -294,3 +326,4 @@ namespace CupheadRLBridge
             }
         }
     }
+}

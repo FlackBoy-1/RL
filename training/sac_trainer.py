@@ -9,6 +9,7 @@ training/sac_trainer.py — Алгоритм обучения Recurrent Multi-Di
 
 import copy
 import math
+import os
 from pathlib import Path
 import sys
 import time
@@ -139,7 +140,7 @@ class RecurrentSACTrainer:
         critic_trunk_params = [p for p in self.critic.parameters() if id(p) not in critic_head_ids]
         self.critic_opt = torch.optim.AdamW(
             [
-                {"params": critic_trunk_params, "weight_decay": 1e-5},
+                {"params": critic_trunk_params, "weight_decay": 1e-4},
                 {"params": critic_head_params, "weight_decay": 0.0},
             ],
             lr=self.lr_critic,
@@ -147,13 +148,21 @@ class RecurrentSACTrainer:
         )
         self.alpha_opt = torch.optim.Adam([self.log_alpha], lr=self.lr_alpha)
 
-        # Защита визуальных признаков CNN (z_t) для освоенных фаз без заморозки GRU + Dual-Timescale EMA урона
+        # Защита визуальных признаков CNN (z_t) с автообновлением каждые 35 визитов + индекс успеха S_k (урон+HP+DPS)
         self._anchor_encoders: dict[int, Optional[VisionCore]] = {1: None, 2: None, 3: None}
         self._anchored_phases: set[int] = set()
+        self._anchor_refresh_cooldown: dict[int, int] = {1: 0, 2: 0, 3: 0}
         self._phase_clear_rates: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
         self._phase_dmg_fast: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
         self._phase_dmg_slow: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
         self._phase_dmg_inited: dict[int, bool] = {1: False, 2: False, 3: False}
+        self._phase_pace_ema: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
+        self._phase_pace_peak: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
+        self._phase_entropy_ema: dict[int, float] = {1: 4.0, 2: 4.0, 3: 4.0}
+        self._blind_noise_valve: dict[int, bool] = {1: False, 2: False, 3: False}
+        self._valve_open_updates: dict[int, int] = {1: 0, 2: 0, 3: 0}
+        self._valve_ever_opened: dict[int, bool] = {1: False, 2: False, 3: False}
+        self._valve_exit_blend: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
         self._phase_visit_counts: dict[int, int] = {1: 0, 2: 0, 3: 0}
         self._phase_buffer_steps: dict[int, int] = {1: 0, 2: 0, 3: 0}
         self._anchor_degrade_visits: dict[int, int] = {1: 0, 2: 0, 3: 0}
@@ -261,10 +270,13 @@ class RecurrentSACTrainer:
         rates: dict[int, float],
         visit_counts: Optional[dict[int, int]] = None,
         phase_ep_dmg_ratios: Optional[dict[int, float]] = None,
+        phase_ep_hp_lost: Optional[dict[int, int]] = None,
+        phase_ep_durations: Optional[dict[int, float]] = None,
+        phase_ep_cleared: Optional[dict[int, bool]] = None,
         visited_phases: Optional[set[int]] = None,
         phase_buffer_steps: Optional[dict[int, int]] = None,
     ) -> None:
-        """Обновляет Dual-Timescale EMA урона (D_fast, D_slow) и визуальный якорь CNN (z_t)."""
+        """Обновляет комплексный индекс успеха S_k (урон + чистота по HP + относительный темп) и автообновляемый CNN-якорь."""
         if phase_buffer_steps is not None:
             for k_ph, v_st in phase_buffer_steps.items():
                 self._phase_buffer_steps[int(k_ph)] = int(v_st)
@@ -280,14 +292,30 @@ class RecurrentSACTrainer:
             new_visit = (ph in visited_phases) if visited_phases is not None else (visits > prev_v)
 
             if new_visit and phase_ep_dmg_ratios is not None and ph in phase_ep_dmg_ratios:
-                d_val = max(0.0, min(1.0, float(phase_ep_dmg_ratios[ph])))
+                d_k = max(0.0, min(1.0, float(phase_ep_dmg_ratios[ph])))
+                hp_lost = max(0, int(phase_ep_hp_lost.get(ph, 0))) if phase_ep_hp_lost else 0
+                h_k = max(0.0, 1.0 - float(hp_lost) / 3.0)
+
+                dur_s = max(1.0, float(phase_ep_durations.get(ph, 12.0))) if phase_ep_durations else 12.0
+                v_k = (100.0 * d_k) / dur_s
+                if d_k > 0.05:
+                    if self._phase_pace_ema[ph] <= 0.0:
+                        self._phase_pace_ema[ph] = v_k
+                        self._phase_pace_peak[ph] = v_k
+                    else:
+                        self._phase_pace_ema[ph] = 0.93 * self._phase_pace_ema[ph] + 0.07 * v_k
+                        self._phase_pace_peak[ph] = max(0.995 * self._phase_pace_peak[ph], v_k)
+                v_ref = max(self._phase_pace_ema[ph], 0.90 * self._phase_pace_peak[ph], 1e-4)
+                p_k = max(0.0, min(1.0, v_k / (1.15 * v_ref))) if d_k > 0.05 else 0.0
+
+                s_k = d_k * (0.45 + 0.35 * h_k + 0.20 * p_k)
                 if not self._phase_dmg_inited[ph]:
-                    self._phase_dmg_fast[ph] = d_val
-                    self._phase_dmg_slow[ph] = d_val
+                    self._phase_dmg_fast[ph] = s_k
+                    self._phase_dmg_slow[ph] = s_k
                     self._phase_dmg_inited[ph] = True
                 else:
-                    self._phase_dmg_fast[ph] = 0.88 * self._phase_dmg_fast[ph] + 0.12 * d_val
-                    self._phase_dmg_slow[ph] = 0.96 * self._phase_dmg_slow[ph] + 0.04 * d_val
+                    self._phase_dmg_fast[ph] = 0.94 * self._phase_dmg_fast[ph] + 0.06 * s_k
+                    self._phase_dmg_slow[ph] = 0.98 * self._phase_dmg_slow[ph] + 0.02 * s_k
 
             if ph in self._anchored_phases and new_visit:
                 if r < (thr - 0.15):
@@ -296,18 +324,48 @@ class RecurrentSACTrainer:
                         self._anchored_phases.discard(ph)
                         self._anchor_encoders[ph] = None
                         self._anchor_degrade_visits[ph] = 0
+                        self._anchor_refresh_cooldown[ph] = 0
                         print(f"[Trainer] Фаза {ph}: просадка {r * 100:.1f}% -> CNN-якорь снят для адаптации.")
                 else:
                     self._anchor_degrade_visits[ph] = 0
+                    if self._anchor_refresh_cooldown[ph] > 0:
+                        self._anchor_refresh_cooldown[ph] -= 1
+                    ep_ok = bool(phase_ep_cleared.get(ph, False)) if phase_ep_cleared else (r >= thr)
+                    if self._anchor_refresh_cooldown[ph] <= 0 and r >= thr and ep_ok:
+                        self._snapshot_encoder_for_phase(ph)
+                        self._anchor_refresh_cooldown[ph] = 35
+                        print(f"[Trainer] Фаза {ph}: плановое обновление слепка CNN-якоря z_t ({r * 100:.1f}%).")
 
             if visits >= 20 and r >= thr and ph not in self._anchored_phases:
                 self._anchored_phases.add(ph)
                 self._snapshot_encoder_for_phase(ph)
+                self._anchor_refresh_cooldown[ph] = 35
                 print(f"[Trainer] Фаза {ph}: {r * 100:.1f}% ({visits} поп.) -> включён CNN-якорь z_t (w={self.feat_anchor_weight}).")
 
     @property
     def alpha(self) -> torch.Tensor:
         return self.log_alpha.exp().detach()
+
+    def get_phase_axis_hold(self, phase_id: int, visit_num: Optional[int] = None) -> int:
+        """Возвращает длину удержания Horizontal/Vertical с плавным снятием инерции по _valve_exit_blend."""
+        ph = max(1, min(3, int(phase_id)))
+        v = int(visit_num) if visit_num is not None else 1
+        if self._blind_noise_valve.get(ph, False):
+            if v % 4 == 0:
+                return 1
+            upd_open = max(0, int(self._valve_open_updates.get(ph, 0)))
+            return min(3, 2 + (upd_open // 350))
+        blend = float(self._valve_exit_blend.get(ph, 0.0))
+        if blend <= 0.0:
+            return 1
+        if blend >= 0.66:
+            if v % 4 == 0:
+                return 1
+            upd_open = max(0, int(self._valve_open_updates.get(ph, 0)))
+            return min(3, 2 + (upd_open // 350))
+        if blend >= 0.33:
+            return 1 if (v % 2 == 0) else 2
+        return 2 if (v % 4 == 1) else 1
 
     def _get_step_alpha_heads(self, phase_ids: Optional[torch.Tensor], b: int, t: int, num_heads: int) -> torch.Tensor:
         alpha_mat = self.alpha[:, :num_heads]
@@ -508,8 +566,17 @@ class RecurrentSACTrainer:
             critic_loss = F.smooth_l1_loss(q1_pred.float(), y_norm_q1, beta=1.0) + F.smooth_l1_loss(q2_pred.float(), y_norm_q2, beta=1.0)
 
             feat_anchor_loss = torch.tensor(0.0, device=self.device)
-            if self._anchored_phases and phase_train is not None and not self._cnn_frozen and self.feat_anchor_weight > 0.0:
+            if (
+                self._anchored_phases
+                and phase_train is not None
+                and not self._cnn_frozen
+                and self.feat_anchor_weight > 0.0
+                and (self.update_steps % 2 == 0)
+            ):
                 ph_flat_enc = torch.clamp(phase_train.long().reshape(b, -1), 1, 3)
+                train_frames = frames[:, bi:train_end]
+                total_train_elems = float(ph_flat_enc.numel())
+                eff_anchor_w = 2.0 * self.feat_anchor_weight
                 for aph in self._anchored_phases:
                     anc_enc = self._anchor_encoders.get(aph)
                     if anc_enc is None:
@@ -517,17 +584,12 @@ class RecurrentSACTrainer:
                     mask_ph = (ph_flat_enc == aph)
                     if not mask_ph.any():
                         continue
+                    sel_frames = train_frames[mask_ph]
                     with torch.no_grad():
-                        _, _, anc_all_z, _ = anc_enc(
-                            frames[:, :train_end],
-                            hud[:, :train_end],
-                            None,
-                            burn_in=bi,
-                            prev_action_oh=prev_action_oh[:, :train_end],
-                        )
-                        anc_z = anc_all_z[:, bi:]
-                    z_diff = (z_emb.float() - anc_z.float()).pow(2).mean(dim=-1)
-                    feat_anchor_loss = feat_anchor_loss + self.feat_anchor_weight * torch.where(mask_ph, z_diff, 0.0).mean()
+                        anc_z_sel, _ = anc_enc.encode_frames(sel_frames)
+                    z_sel = z_emb[mask_ph].float()
+                    z_diff_sum = (z_sel - anc_z_sel.float()).pow(2).mean(dim=-1).sum()
+                    feat_anchor_loss = feat_anchor_loss + eff_anchor_w * (z_diff_sum / total_train_elems)
 
             inv_loss = torch.tensor(0.0, device=self.device)
             if z_emb.shape[1] >= 2 and not self._cnn_frozen:
@@ -564,16 +626,26 @@ class RecurrentSACTrainer:
             self.encoder_opt.step()
             self.critic_opt.step()
 
-        # Дополнительные шаги чистого критика на тех же признаках для быстрого контрастирования Q(s, a)
+        # Дополнительные шаги чистого критика (0.5x масштаб на редких фазах N_ph < 60 против локального переобучения)
         if self.critic_updates_per_step > 1:
             feat_crt_det = feat.detach()
             for _ in range(self.critic_updates_per_step - 1):
                 with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=self._use_amp):
                     q1_extra, q2_extra = self.critic(feat_crt_det, act_train, level_mode=level_mode, phase_ids=phase_train)
-                    critic_loss_extra = (
-                        F.smooth_l1_loss(q1_extra.float(), y_norm_q1, beta=1.0)
-                        + F.smooth_l1_loss(q2_extra.float(), y_norm_q2, beta=1.0)
+                    l_ex = (
+                        F.smooth_l1_loss(q1_extra.float(), y_norm_q1, beta=1.0, reduction="none")
+                        + F.smooth_l1_loss(q2_extra.float(), y_norm_q2, beta=1.0, reduction="none")
                     )
+                    if phase_train is not None:
+                        ph_ex = torch.clamp(phase_train.long(), 1, 3)
+                        w_ex = torch.ones_like(l_ex)
+                        for ph_i in (1, 2, 3):
+                            m_ex = (ph_ex == ph_i)
+                            if 0 < int(m_ex.sum().item()) < 60:
+                                w_ex = torch.where(m_ex, 0.5, w_ex)
+                        critic_loss_extra = (l_ex * w_ex).mean()
+                    else:
+                        critic_loss_extra = l_ex.mean()
                 self.critic_opt.zero_grad(set_to_none=True)
                 if self.scaler.is_enabled():
                     self.scaler.scale(critic_loss_extra).backward()
@@ -607,7 +679,7 @@ class RecurrentSACTrainer:
             nn.utils.clip_grad_norm_(self.actor.parameters(), self.grad_clip)
             self.actor_opt.step()
 
-        # Единое управление log_alpha через производную нормированного урона фазы (D_fast - D_slow)
+        # Единое управление log_alpha: индекс успеха S_k (урон+HP+темп) + асимметричное остывание по доле в батче
         dims = MultiDiscreteActor.PLANE_DIMS if level_mode.lower() == "plane" else MultiDiscreteActor.GROUND_DIMS
         ratios = self.head_entropy_ratios[:len(dims)]
         raw_h_vec = torch.tensor(
@@ -616,24 +688,62 @@ class RecurrentSACTrainer:
             dtype=torch.float32,
         )
 
+        phase_fracs: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
         if phase_train is None:
+            phase_fracs[1] = 1.0
             ent_diff = head_ents.detach().float() - raw_h_vec.view(1, 1, len(dims))
             alpha_loss = (self.log_alpha[1, :len(dims)].view(1, 1, len(dims)) * ent_diff).mean()
         else:
             idx_ph = torch.clamp(phase_train.long().reshape(b, -1), 1, 3)
+            tot_frames = max(1.0, float(idx_ph.numel()))
             alpha_loss = torch.tensor(0.0, device=self.device, dtype=torch.float32)
             for ph_i in (1, 2, 3):
                 mask_p = (idx_ph == ph_i)
-                if int(mask_p.sum().item()) >= 10:
-                    d_fast = self._phase_dmg_fast.get(ph_i, 0.0)
-                    d_slow = self._phase_dmg_slow.get(ph_i, 0.0)
-                    d_trend = d_fast - d_slow
-                    kappa = max(0.35, min(1.25, 1.0 - 0.55 * d_fast - 1.5 * d_trend))
+                cnt_p = int(mask_p.sum().item())
+                if cnt_p >= 10:
+                    cur_ent_ph = float(head_ents.detach()[mask_p].sum(dim=-1).mean().item())
+                    self._phase_entropy_ema[ph_i] = 0.95 * self._phase_entropy_ema[ph_i] + 0.05 * cur_ent_ph
+                    raw_frac = max(0.03, min(1.0, float(cnt_p) / tot_frames))
+                    clear_ph = self._phase_clear_rates.get(ph_i, 0.0)
+                    s_fast = self._phase_dmg_fast.get(ph_i, 0.0)
+                    s_slow = self._phase_dmg_slow.get(ph_i, 0.0)
+                    s_trend = s_fast - s_slow
+                    mastery = max(0.0, min(1.0, s_fast / 0.85))
+                    buf_steps = self._phase_buffer_steps.get(ph_i, 0)
+
+                    # Триггер Шмитта: вход > 3.50 нат при >= 5500 шагах и M < 0.10; выход строго по M >= 0.15
+                    ent_ema = self._phase_entropy_ema[ph_i]
+                    was_open = self._blind_noise_valve.get(ph_i, False)
+                    if was_open:
+                        is_blind_noise = mastery < 0.15
+                    else:
+                        is_blind_noise = (buf_steps >= 5500) and (mastery < 0.10) and (ent_ema > 3.50)
+                    self._blind_noise_valve[ph_i] = is_blind_noise
+                    if is_blind_noise:
+                        self._valve_ever_opened[ph_i] = True
+                        self._valve_exit_blend[ph_i] = 1.0
+                        self._valve_open_updates[ph_i] = self._valve_open_updates.get(ph_i, 0) + 1
+                    elif self._valve_ever_opened.get(ph_i, False):
+                        target_blend = max(0.0, min(1.0, (0.25 - s_fast) / (0.25 - 0.1275)))
+                        cur_blend = float(self._valve_exit_blend.get(ph_i, 1.0))
+                        self._valve_exit_blend[ph_i] = max(0.0, min(1.0, 0.996 * cur_blend + 0.004 * target_blend))
+                        if self._valve_exit_blend[ph_i] < 1e-3 and target_blend <= 0.0:
+                            self._valve_exit_blend[ph_i] = 0.0
+                            self._valve_open_updates[ph_i] = 0
+                    else:
+                        self._valve_open_updates[ph_i] = 0
+                    phase_fracs[ph_i] = 0.5 if is_blind_noise else (raw_frac if clear_ph >= 0.30 else min(raw_frac, 0.12))
+
+                    if is_blind_noise:
+                        kappa = 2.25
+                    else:
+                        kappa = max(0.25, min(1.40, 1.15 - 0.90 * mastery - 0.60 * s_trend))
                     target_h_ph = (raw_h_vec * kappa).view(1, len(dims))
                     ent_diff_ph = head_ents.detach()[mask_p].float() - target_h_ph
                     log_a_ph = self.log_alpha[ph_i, :len(dims)].view(1, len(dims))
                     alpha_loss = alpha_loss + (log_a_ph * ent_diff_ph).mean()
 
+        prev_la = self.log_alpha.detach().clone()
         self.alpha_opt.zero_grad(set_to_none=True)
         if alpha_loss.requires_grad:
             alpha_loss.backward()
@@ -641,15 +751,23 @@ class RecurrentSACTrainer:
 
         with torch.no_grad():
             for ph in (1, 2, 3):
-                lo_a = self.min_alpha
-                hi_a = self.max_alpha
-                visits_ph = self._phase_visit_counts.get(ph, 0)
-                clear_ph = self._phase_clear_rates.get(ph, 0.0)
-                d_fast = self._phase_dmg_fast.get(ph, 0.0)
-                if visits_ph >= 20 and clear_ph >= 0.60:
-                    hi_a = min(hi_a, 0.0040)
-                elif visits_ph > 150 and clear_ph == 0.0 and d_fast < 0.20:
-                    lo_a = max(lo_a, 0.0035)
+                if phase_fracs[ph] <= 0.0:
+                    self.log_alpha[ph].copy_(prev_la[ph])
+                else:
+                    delta_la = self.log_alpha[ph] - prev_la[ph]
+                    scaled_delta = torch.where(delta_la < 0.0, delta_la * phase_fracs[ph], delta_la)
+                    self.log_alpha[ph].copy_(prev_la[ph] + scaled_delta)
+
+                s_fast = self._phase_dmg_fast.get(ph, 0.0)
+                mastery = max(0.0, min(1.0, s_fast / 0.85))
+                hi_a = min(self.max_alpha, 0.0095 - mastery * (0.0095 - 0.0022))
+                if self._blind_noise_valve.get(ph, False):
+                    lo_a = 0.0028
+                else:
+                    prog = max(0.0, min(1.0, (s_fast - 0.25) / 0.60))
+                    lo_law = self.init_alpha - prog * (self.init_alpha - 0.0008)
+                    blend = float(self._valve_exit_blend.get(ph, 0.0)) if self._valve_ever_opened.get(ph, False) else 0.0
+                    lo_a = lo_law + blend * (0.0028 - lo_law)
                 self.log_alpha[ph].clamp_(math.log(lo_a), math.log(hi_a))
             self.log_alpha[0].clamp_(math.log(self.min_alpha), math.log(self.max_alpha))
 
@@ -679,6 +797,32 @@ class RecurrentSACTrainer:
         if self.update_steps % 4 == 0 or not self._last_metrics_cache:
             alpha_snap = self.alpha.detach().float()
             sig_ph1 = self.critic.ground_branches["1"].q1_head.sigma.detach().float().reshape(())
+            sig_ph2 = self.critic.ground_branches["2"].q1_head.sigma.detach().float().reshape(())
+            sig_ph3 = self.critic.ground_branches["3"].q1_head.sigma.detach().float().reshape(())
+
+            with torch.no_grad():
+                elem_crt = (
+                    F.smooth_l1_loss(q1_pred.detach().float(), y_norm_q1, beta=1.0, reduction="none")
+                    + F.smooth_l1_loss(q2_pred.detach().float(), y_norm_q2, beta=1.0, reduction="none")
+                ).squeeze(-1)
+                elem_ent = ent_pi.detach().float().squeeze(-1)
+                nan_t = torch.tensor(float("nan"), device=self.device)
+                crt_phs = []
+                ent_phs = []
+                if phase_train is not None:
+                    ph_m = torch.clamp(phase_train.long().squeeze(-1), 1, 3)
+                    for ph_i in (1, 2, 3):
+                        msk = (ph_m == ph_i)
+                        if msk.any():
+                            crt_phs.append(elem_crt[msk].mean())
+                            ent_phs.append(elem_ent[msk].mean())
+                        else:
+                            crt_phs.append(nan_t)
+                            ent_phs.append(nan_t)
+                else:
+                    crt_phs = [elem_crt.mean(), nan_t, nan_t]
+                    ent_phs = [elem_ent.mean(), nan_t, nan_t]
+
             scalars = torch.stack([
                 critic_loss.detach().float().reshape(()),
                 actor_loss.detach().float().reshape(()),
@@ -686,25 +830,41 @@ class RecurrentSACTrainer:
                 alpha_snap[1:].mean().reshape(()),
                 ent_pi.detach().mean().float().reshape(()),
                 sig_ph1,
-                rew_train.detach().mean().float().reshape(()),
+                sig_ph2,
+                sig_ph3,
                 alpha_snap[1].mean().reshape(()),
                 alpha_snap[2].mean().reshape(()),
                 alpha_snap[3].mean().reshape(()),
+                crt_phs[0],
+                crt_phs[1],
+                crt_phs[2],
+                ent_phs[0],
+                ent_phs[1],
+                ent_phs[2],
             ]).cpu().tolist()
             self._last_metrics_cache = {
                 "critic_loss": float(scalars[0]),
+                "critic_loss_ph1": float(scalars[11]),
+                "critic_loss_ph2": float(scalars[12]),
+                "critic_loss_ph3": float(scalars[13]),
                 "actor_loss": float(scalars[1]),
                 "inv_loss": float(scalars[2]),
                 "alpha": float(scalars[3]),
-                "alpha_ph1": float(scalars[7]),
-                "alpha_ph2": float(scalars[8]),
-                "alpha_ph3": float(scalars[9]),
+                "alpha_ph1": float(scalars[8]),
+                "alpha_ph2": float(scalars[9]),
+                "alpha_ph3": float(scalars[10]),
                 "entropy": float(scalars[4]),
+                "entropy_ph1": float(scalars[14]),
+                "entropy_ph2": float(scalars[15]),
+                "entropy_ph3": float(scalars[16]),
                 "popart_sigma": float(scalars[5]),
+                "popart_sigma_ph1": float(scalars[5]),
+                "popart_sigma_ph2": float(scalars[6]),
+                "popart_sigma_ph3": float(scalars[7]),
+                "success_ph1": float(self._phase_dmg_fast.get(1, 0.0)),
+                "success_ph2": float(self._phase_dmg_fast.get(2, 0.0)),
+                "success_ph3": float(self._phase_dmg_fast.get(3, 0.0)),
                 "update_steps": float(self.update_steps),
-                "avg_age_steps": float(batch["avg_age_steps"]) if "avg_age_steps" in batch else 0.0,
-                "combat_share_pct": float(batch["combat_share_pct"]) if "combat_share_pct" in batch else 0.0,
-                "batch_mean_rew": float(scalars[6]),
             }
         else:
             self._last_metrics_cache["update_steps"] = float(self.update_steps)
@@ -761,7 +921,7 @@ class RecurrentSACTrainer:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "arch_version": "v2.0",
+            "arch_version": "v2.3",
             "encoder": self.encoder.state_dict(),
             "actor": self.actor.state_dict(),
             "critic": self.critic.state_dict(),
@@ -776,6 +936,7 @@ class RecurrentSACTrainer:
                 "alpha": self.alpha_opt.state_dict(),
             },
             "anchored_phases": sorted(self._anchored_phases),
+            "anchor_refresh_cooldown": dict(self._anchor_refresh_cooldown),
             "anchor_encoders": {
                 int(ph): net.state_dict() for ph, net in self._anchor_encoders.items() if net is not None
             },
@@ -784,9 +945,21 @@ class RecurrentSACTrainer:
             "phase_dmg_fast": dict(self._phase_dmg_fast),
             "phase_dmg_slow": dict(self._phase_dmg_slow),
             "phase_dmg_inited": dict(self._phase_dmg_inited),
+            "phase_pace_ema": dict(self._phase_pace_ema),
+            "phase_pace_peak": dict(self._phase_pace_peak),
+            "phase_entropy_ema": dict(self._phase_entropy_ema),
+            "blind_noise_valve": dict(self._blind_noise_valve),
+            "valve_open_updates": dict(self._valve_open_updates),
+            "valve_ever_opened": dict(self._valve_ever_opened),
+            "valve_exit_blend": dict(self._valve_exit_blend),
             "meta": extra_meta or {},
         }
-        torch.save(payload, p)
+        tmp_p = p.with_name(f"{p.name}.tmp")
+        with open(tmp_p, "wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_p, p)
 
     def load_checkpoint(self, path: str | Path, load_optimizers: bool = True) -> Dict[str, Any]:
         ckpt = torch.load(path, map_location=self.device, weights_only=True)
@@ -824,10 +997,40 @@ class RecurrentSACTrainer:
             self._phase_visit_counts.update({int(k): int(v) for k, v in ckpt["phase_visit_counts"].items()})
         if "phase_dmg_fast" in ckpt:
             self._phase_dmg_fast.update({int(k): float(v) for k, v in ckpt["phase_dmg_fast"].items()})
+            self._last_metrics_cache["success_ph1"] = float(self._phase_dmg_fast.get(1, 0.0))
+            self._last_metrics_cache["success_ph2"] = float(self._phase_dmg_fast.get(2, 0.0))
+            self._last_metrics_cache["success_ph3"] = float(self._phase_dmg_fast.get(3, 0.0))
         if "phase_dmg_slow" in ckpt:
             self._phase_dmg_slow.update({int(k): float(v) for k, v in ckpt["phase_dmg_slow"].items()})
         if "phase_dmg_inited" in ckpt:
             self._phase_dmg_inited.update({int(k): bool(v) for k, v in ckpt["phase_dmg_inited"].items()})
+        if "phase_pace_ema" in ckpt:
+            self._phase_pace_ema.update({int(k): float(v) for k, v in ckpt["phase_pace_ema"].items()})
+        if "phase_pace_peak" in ckpt:
+            self._phase_pace_peak.update({int(k): float(v) for k, v in ckpt["phase_pace_peak"].items()})
+        if "phase_entropy_ema" in ckpt:
+            self._phase_entropy_ema.update({int(k): float(v) for k, v in ckpt["phase_entropy_ema"].items()})
+        if "blind_noise_valve" in ckpt:
+            self._blind_noise_valve.update({int(k): bool(v) for k, v in ckpt["blind_noise_valve"].items()})
+        if "valve_open_updates" in ckpt:
+            self._valve_open_updates.update({int(k): int(v) for k, v in ckpt["valve_open_updates"].items()})
+        if "valve_ever_opened" in ckpt:
+            self._valve_ever_opened.update({int(k): bool(v) for k, v in ckpt["valve_ever_opened"].items()})
+        else:
+            for ph_k in (1, 2, 3):
+                if self._blind_noise_valve.get(ph_k, False) or self._valve_open_updates.get(ph_k, 0) > 0:
+                    self._valve_ever_opened[ph_k] = True
+        if "valve_exit_blend" in ckpt:
+            self._valve_exit_blend.update({int(k): float(v) for k, v in ckpt["valve_exit_blend"].items()})
+        else:
+            for ph_k in (1, 2, 3):
+                if self._blind_noise_valve.get(ph_k, False):
+                    self._valve_exit_blend[ph_k] = 1.0
+                elif self._valve_ever_opened.get(ph_k, False):
+                    sf = float(self._phase_dmg_fast.get(ph_k, 0.0))
+                    self._valve_exit_blend[ph_k] = max(0.0, min(1.0, (0.25 - sf) / (0.25 - 0.1275)))
+        if "anchor_refresh_cooldown" in ckpt:
+            self._anchor_refresh_cooldown.update({int(k): int(v) for k, v in ckpt["anchor_refresh_cooldown"].items()})
         if ckpt.get("anchored_phases"):
             self._anchored_phases = {int(p) for p in ckpt["anchored_phases"]}
         if isinstance(ckpt.get("anchor_encoders"), dict):
@@ -865,14 +1068,30 @@ if __name__ == "__main__":
         "phase_ids": np.random.randint(1, 4, size=(4, t_span, 1), dtype=np.int64),
     }
 
-    # Проверка трекера урона (D_fast / D_slow) и обновления градиентов
-    trainer.update_phase_clear_rates({1: 0.0, 2: 0.0, 3: 0.0}, visit_counts={1: 1, 2: 0, 3: 0}, phase_ep_dmg_ratios={1: 0.40}, visited_phases={1})
-    trainer.update_phase_clear_rates({1: 0.0, 2: 0.0, 3: 0.0}, visit_counts={1: 2, 2: 0, 3: 0}, phase_ep_dmg_ratios={1: 0.80}, visited_phases={1})
-    assert trainer._phase_dmg_fast[1] > trainer._phase_dmg_slow[1], "D_fast должен обгонять D_slow при росте урона!"
+    # Проверка индекса успеха S_k (урон + HP + темп) и обновления градиентов
+    trainer.update_phase_clear_rates(
+        {1: 0.0, 2: 0.0, 3: 0.0},
+        visit_counts={1: 1, 2: 0, 3: 0},
+        phase_ep_dmg_ratios={1: 0.40},
+        phase_ep_hp_lost={1: 2},
+        phase_ep_durations={1: 20.0},
+        visited_phases={1},
+    )
+    trainer.update_phase_clear_rates(
+        {1: 0.0, 2: 0.0, 3: 0.0},
+        visit_counts={1: 2, 2: 0, 3: 0},
+        phase_ep_dmg_ratios={1: 1.00},
+        phase_ep_hp_lost={1: 0},
+        phase_ep_durations={1: 10.0},
+        visited_phases={1},
+    )
+    assert trainer._phase_dmg_fast[1] > trainer._phase_dmg_slow[1], "S_fast должен обгонять S_slow при росте успеха!"
 
     metrics = trainer.update(fake_batch, level_mode="Level")
     for k, v in metrics.items():
+        if k.endswith(("_ph1", "_ph2", "_ph3")) and math.isnan(v):
+            continue
         assert not math.isnan(v) and not math.isinf(v), f"NaN/Inf в метрике {k}: {v}"
 
-    print("SMOKE-ТЕСТ v2.2 SAC_TRAINER ПРОЙДЕН УСПЕШНО!")
+    print("SMOKE-ТЕСТ v2.3 SAC_TRAINER ПРОЙДЕН УСПЕШНО!")
 

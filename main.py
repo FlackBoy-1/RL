@@ -432,6 +432,7 @@ class AsyncRLRunner:
             jpeg_quality=jpeg_q,
             seed=self.seed,
         )
+        self.buffer.set_mastered_phases(self.trainer._anchored_phases)
         save_best_dmg = bool(self.hot_cfg.get_nested("checkpoints", "save_best_damage") if self.hot_cfg.get_nested("checkpoints", "save_best_damage") is not None else True)
         save_best_wr = bool(self.hot_cfg.get_nested("checkpoints", "save_best_winrate") if self.hot_cfg.get_nested("checkpoints", "save_best_winrate") is not None else True)
         self.ckpt_mgr = SmartCheckpointManager(self.run_logger.checkpoints_dir, save_best_damage=save_best_dmg, save_best_winrate=save_best_wr)
@@ -747,14 +748,19 @@ class AsyncRLRunner:
 
                 self._current_level_mode = info.get("level_mode", "Level")
                 cur_active_phase = 1
-                pending_phase_target: Optional[int] = None
-                pending_phase_steps_left: int = 0
                 phase_hp_start: dict[int, int] = {1: 3}
                 phase_hp_end: dict[int, int] = {}
                 phase_pct_in: dict[int, float] = {1: 100.0}
                 phase_pct_out: dict[int, float] = {1: 100.0}
+                phase_time_acc: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
+                phase_boss_dmg_acc: dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0}
                 hidden = self.env_encoder.init_hidden(1, self._actor_device)
                 prev_action_arr = np.zeros(4, dtype=np.int64)
+                ep_phase_visits = self._get_phase_visit_counts()
+                hold_hv: list[int] = [0, 0]
+                hold_hv_left: int = 0
+                hold_hv_phase: int = 1
+                hold_hv_n: int = self.trainer.get_phase_axis_hold(1, visit_num=ep_phase_visits.get(1, 0) + 1)
                 done = False
                 ep_steps = 0
                 combat_steps = 0
@@ -824,6 +830,25 @@ class AsyncRLRunner:
                         action = actions_t.squeeze(0).tolist()
                         if (not self._resumed_from_ckpt) and ep <= 2:
                             action = [0, 0, 0, 0]
+                            hold_hv_left = 0
+                        else:
+                            if cur_active_phase != hold_hv_phase:
+                                hold_hv_phase = cur_active_phase
+                                hold_hv_left = 0
+                                next_visit_num = ep_phase_visits.get(cur_active_phase, 0) + 1
+                                hold_hv_n = self.trainer.get_phase_axis_hold(cur_active_phase, visit_num=next_visit_num)
+                            if hold_hv_n > 1:
+                                if hold_hv_left > 0:
+                                    action[0] = hold_hv[0]
+                                    action[1] = hold_hv[1]
+                                    hold_hv_left -= 1
+                                else:
+                                    hold_hv = [int(action[0]), int(action[1])]
+                                    hold_hv_left = hold_hv_n - 1
+                            else:
+                                hold_hv_left = 0
+                            if int(action[3]) == 1:
+                                hold_hv_left = 0
                         eye_tab_active = (self._attn_mm[1] == 1)
                         attn_map = attn_t.squeeze(0).squeeze(0).numpy() if eye_tab_active else None
                     recent_gpu_ms.append((time.perf_counter() - t0_gpu) * 1000.0)
@@ -894,27 +919,20 @@ class AsyncRLRunner:
                     raw_phase_id = max(1, min(3, int(tel_step.get("phase", 1))))
                     step_hero_hp = max(0, int(tel_step.get("hero_hp", 3)))
                     step_ph_pct = float(tel_step.get("phase_hp_percent", 100.0))
+                    step_bdmg = max(0.0, float(tel_step.get("boss_damage", 0.0)))
+                    if step_bdmg <= 120.0:
+                        phase_boss_dmg_acc[cur_active_phase] = phase_boss_dmg_acc.get(cur_active_phase, 0.0) + step_bdmg
+                    if combat_active:
+                        phase_time_acc[cur_active_phase] = phase_time_acc.get(cur_active_phase, 0.0) + self.env.step_interval_sec
                     if raw_phase_id == cur_active_phase:
                         phase_pct_out[cur_active_phase] = step_ph_pct
-                    # Задержка переключения эффективной фазы на 10 шагов (0.5 с на 20 Hz), пока долетают снаряды прошлой фазы
-                    if raw_phase_id != cur_active_phase:
-                        if pending_phase_target != raw_phase_id:
-                            pending_phase_target = raw_phase_id
-                            pending_phase_steps_left = 10
-                        else:
-                            pending_phase_steps_left -= 1
-                        if pending_phase_steps_left <= 0 or done:
-                            phase_hp_end[cur_active_phase] = step_hero_hp
-                            phase_pct_out[cur_active_phase] = 0.0
-                            cur_active_phase = raw_phase_id
-                            phase_hp_start[cur_active_phase] = step_hero_hp
-                            phase_pct_in[cur_active_phase] = step_ph_pct if not done else 100.0
-                            phase_pct_out[cur_active_phase] = step_ph_pct if not done else 100.0
-                            pending_phase_target = None
-                            pending_phase_steps_left = 0
-                    else:
-                        pending_phase_target = None
-                        pending_phase_steps_left = 0
+                    elif raw_phase_id > cur_active_phase:
+                        phase_hp_end[cur_active_phase] = step_hero_hp
+                        phase_pct_out[cur_active_phase] = 0.0
+                        cur_active_phase = raw_phase_id
+                        phase_hp_start[cur_active_phase] = step_hero_hp
+                        phase_pct_in[cur_active_phase] = step_ph_pct if not done else 100.0
+                        phase_pct_out[cur_active_phase] = step_ph_pct if not done else 100.0
                     self.buffer.add(
                         latest_rgb=cur_rgb,
                         hud=obs["hud"],
@@ -998,17 +1016,25 @@ class AsyncRLRunner:
                 }
                 no_hit_tags: list[str] = []
                 phase_ep_dmg_ratios: dict[int, float] = {}
+                phase_ep_hp_lost: dict[int, int] = {}
+                phase_ep_cleared: dict[int, bool] = {}
                 for p_id in range(1, phase_reached + 1):
                     p_ok = ph_ok_map[p_id]
-                    self._phase_clear_hist[p_id].append(1 if p_ok else 0)
-                    if p_ok:
+                    honest_clear = bool(p_ok and phase_boss_dmg_acc.get(p_id, 0.0) >= 20.0)
+                    phase_ep_cleared[p_id] = honest_clear
+                    self._phase_clear_hist[p_id].append(1 if honest_clear else 0)
+                    if honest_clear:
                         phase_ep_dmg_ratios[p_id] = 1.0
+                    elif p_ok:
+                        # Секретный скип фазы без нанесения урона (< 20 HP): не засчитываем как боевой успех
+                        phase_ep_dmg_ratios[p_id] = 0.0
                     else:
                         pct_in = float(phase_pct_in.get(p_id, 100.0))
                         pct_out = float(phase_pct_out.get(p_id, pct_in))
                         phase_ep_dmg_ratios[p_id] = max(0.0, min(1.0, (pct_in - pct_out) / 100.0))
                     hp_in = phase_hp_start.get(p_id, 3)
                     hp_out = phase_hp_end.get(p_id, hero_hp_end)
+                    phase_ep_hp_lost[p_id] = max(0, hp_in - hp_out)
                     is_no_hit_ph = p_ok and (hp_out >= hp_in) and (hp_out > 0)
                     if p_ok and (p_id in self.trainer._anchored_phases):
                         no_hit_tags.append(f"[NO-HIT:Ph{p_id}]" if is_no_hit_ph else f"[HIT:Ph{p_id}]")
@@ -1020,9 +1046,13 @@ class AsyncRLRunner:
                     phase_clear_rates,
                     visit_counts=phase_visit_counts,
                     phase_ep_dmg_ratios=phase_ep_dmg_ratios,
+                    phase_ep_hp_lost=phase_ep_hp_lost,
+                    phase_ep_durations=phase_time_acc,
+                    phase_ep_cleared=phase_ep_cleared,
                     visited_phases=visited_phases,
                     phase_buffer_steps=self.buffer.get_phase_step_counts(),
                 )
+                self.buffer.set_mastered_phases(self.trainer._anchored_phases)
                 is_ep_timeout = bool(step_info.get("truncated", False))
                 self.run_logger.record_episode_timeout(is_ep_timeout)
                 damage_pct = max(0.0, 100.0 - boss_left)
@@ -1110,12 +1140,12 @@ class AsyncRLRunner:
                     a2 = lm.get("alpha_ph2", lm.get("alpha", 0.0))
                     a3 = lm.get("alpha_ph3", lm.get("alpha", 0.0))
                     pcr = phase_clear_rates
+                    suc = self.trainer._phase_dmg_fast
                     anc_s = "/".join("Feat" if p in self.trainer._anchored_phases else "None" for p in (1, 2, 3))
                     print(
                         f"   [Diag] Буфер: {int(ram_st['size']):,} | Upd: {int(lm.get('update_steps', 0)):,} | "
-                        f"Возраст: ~{int(lm.get('avg_age_steps', 0)):,} | Боевых: {lm.get('combat_share_pct', 0.0):.0f}% | "
                         f"Alpha(Ph1/2/3): {a1:.4f}/{a2:.4f}/{a3:.4f} | Clear(Ph1/2/3): {pcr[1]*100:.0f}%/{pcr[2]*100:.0f}%/{pcr[3]*100:.0f}% | "
-                        f"Anchor: {anc_s} | MeanRew: {lm.get('batch_mean_rew', 0.0):+.3f}"
+                        f"Success(Ph1/2/3): {suc[1]*100:.0f}%/{suc[2]*100:.0f}%/{suc[3]*100:.0f}% | Anchor: {anc_s}"
                     )
 
         except KeyboardInterrupt:

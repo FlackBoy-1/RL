@@ -246,7 +246,11 @@ def _fetch_run_bundle(
     act_ema, _, _ = _compute_ema_bands(a_losses, ema_window)
     ent_ema, _, _ = _compute_ema_bands(entropies, ema_window)
 
-    a_eps, a1_s, a2_s, a3_s, sig_s = [], [], [], [], []
+    a_eps, a1_s, a2_s, a3_s = [], [], [], []
+    sig1_s, sig2_s, sig3_s = [], [], []
+    crt_ph_eps, crt1_s, crt2_s, crt3_s = [], [], [], []
+    ent1_s, ent2_s, ent3_s = [], [], []
+    last_suc_ph = [0.0, 0.0, 0.0]
     btn_by_scope: dict[str, dict[str, list[float]]] = {
         sc: {"eps": [], "right": [], "left": [], "jump": [], "up": [], "dash": [], "ex": []}
         for sc in ("all", "ph1", "ph2", "ph3")
@@ -265,7 +269,29 @@ def _fetch_run_bundle(
             a1_s.append(float(aph[0]))
             a2_s.append(float(aph[1]))
             a3_s.append(float(aph[2]))
-            sig_s.append(float(rec.get("popart_sigma", 1.0)))
+            psig = rec.get("popart_sigma_ph")
+            if isinstance(psig, list) and len(psig) >= 3:
+                sig1_s.append(float(psig[0]))
+                sig2_s.append(float(psig[1]))
+                sig3_s.append(float(psig[2]))
+            else:
+                s_def = float(rec.get("popart_sigma", 1.0))
+                sig1_s.append(s_def)
+                sig2_s.append(s_def)
+                sig3_s.append(s_def)
+        suc_raw = rec.get("success_score_ph")
+        if isinstance(suc_raw, list) and len(suc_raw) >= 3:
+            last_suc_ph = [float(suc_raw[0]) * 100.0, float(suc_raw[1]) * 100.0, float(suc_raw[2]) * 100.0]
+        cph = rec.get("critic_loss_ph")
+        eph = rec.get("entropy_ph")
+        if isinstance(cph, list) and len(cph) >= 3 and isinstance(eph, list) and len(eph) >= 3:
+            crt_ph_eps.append(ep_k)
+            crt1_s.append(float(cph[0]) if cph[0] is not None else (crt1_s[-1] if crt1_s else 0.0))
+            crt2_s.append(float(cph[1]) if cph[1] is not None else (crt2_s[-1] if crt2_s else 0.0))
+            crt3_s.append(float(cph[2]) if cph[2] is not None else (crt3_s[-1] if crt3_s else 0.0))
+            ent1_s.append(float(eph[0]) if eph[0] is not None else (ent1_s[-1] if ent1_s else 0.0))
+            ent2_s.append(float(eph[1]) if eph[1] is not None else (ent2_s[-1] if ent2_s else 0.0))
+            ent3_s.append(float(eph[2]) if eph[2] is not None else (ent3_s[-1] if ent3_s else 0.0))
         for sc_name, rec_key in scope_key_map.items():
             pol = rec.get(rec_key)
             if isinstance(pol, dict) and pol:
@@ -325,7 +351,17 @@ def _fetch_run_bundle(
         "alpha_1": a1_s,
         "alpha_2": a2_s,
         "alpha_3": a3_s,
-        "popart_sigma": sig_s,
+        "popart_sigma": sig1_s,
+        "popart_sigma_2": sig2_s,
+        "popart_sigma_3": sig3_s,
+        "ph_metric_eps": crt_ph_eps,
+        "crt_ph1": crt1_s,
+        "crt_ph2": crt2_s,
+        "crt_ph3": crt3_s,
+        "ent_ph1": ent1_s,
+        "ent_ph2": ent2_s,
+        "ent_ph3": ent3_s,
+        "success_ph_pcts": {1: last_suc_ph[0], 2: last_suc_ph[1], 3: last_suc_ph[2]},
         "btn_by_scope": btn_by_scope,
         "phase_deaths": phase_deaths,
         "best_dmg": float(best_dmg_row[0]) if (best_dmg_row and best_dmg_row[0] is not None) else max(damages),
@@ -588,13 +624,16 @@ def _dashboard_process_entry(
                                 dpg.add_line_series([], [], label=lbl, parent="y_inv", tag=t_id)
                                 dpg.bind_item_theme(t_id, th)
 
-                    with dpg.plot(label="Critic Loss (Ошибка Q-функции)", height=265, width=880, tag="plot_crt", crosshairs=True):
+                    with dpg.plot(label="Critic Loss (общий и по фазам Ph1 / Ph2 / Ph3)", height=265, width=880, tag="plot_crt", crosshairs=True):
                         dpg.add_plot_legend(location=dpg.mvPlot_Location_NorthWest)
                         dpg.add_plot_axis(dpg.mvXAxis, label="Попытка", tag="x_crt")
                         with dpg.plot_axis(dpg.mvYAxis, label="Critic Loss", tag="y_crt"):
                             for t_id, lbl, th in [
                                 ("s_crt", "Critic (сырой)", th_raw),
                                 ("s_crt_ema", "[A] Critic EMA", th_purp),
+                                ("s_crt_ph1", "Critic Ph1", th_ph1),
+                                ("s_crt_ph2", "Critic Ph2", th_cyan),
+                                ("s_crt_ph3", "Critic Ph3", th_ph3),
                                 ("s_crt_cmp", "[B] Critic EMA", th_cmp_org),
                             ]:
                                 dpg.add_line_series([], [], label=lbl, parent="y_crt", tag=t_id)
@@ -602,22 +641,24 @@ def _dashboard_process_entry(
 
                 # Вкладка 4: Политика, Энтропия и Alpha
                 with dpg.group(tag="view_pa", show=False):
-                    dpg.add_text("ПОЛИТИКА (ACTOR LOSS), ЭНТРОПИЯ (0.85–1.8) И ПОФАЗНАЯ ALPHA", tag="hover_pa", color=(140, 220, 255))
-                    with dpg.plot(label="Actor Loss и Policy Entropy", height=265, width=880, tag="plot_act", crosshairs=True):
+                    dpg.add_text("ПОЛИТИКА (ACTOR LOSS), ПОФАЗНАЯ ЭНТРОПИЯ И ALPHA", tag="hover_pa", color=(140, 220, 255))
+                    with dpg.plot(label="Actor Loss и Policy Entropy (по фазам Ph1 / Ph2 / Ph3)", height=265, width=880, tag="plot_act", crosshairs=True):
                         dpg.add_plot_legend(location=dpg.mvPlot_Location_NorthWest)
                         dpg.add_plot_axis(dpg.mvXAxis, label="Попытка", tag="x_act")
                         with dpg.plot_axis(dpg.mvYAxis, label="Loss / Наты", tag="y_act"):
                             for t_id, lbl, th in [
                                 ("s_act_ema", "[A] Actor EMA", th_gold),
                                 ("s_act_cmp", "[B] Actor EMA", th_cmp_org),
-                                ("s_ent", "Entropy (сырой)", th_raw),
                                 ("s_ent_ema", "[A] Entropy EMA", th_green),
+                                ("s_ent_ph1", "Entropy Ph1", th_ph1),
+                                ("s_ent_ph2", "Entropy Ph2", th_cyan),
+                                ("s_ent_ph3", "Entropy Ph3", th_ph3),
                                 ("s_ent_cmp", "[B] Entropy EMA", th_cmp_pink),
                             ]:
                                 dpg.add_line_series([], [], label=lbl, parent="y_act", tag=t_id)
                                 dpg.bind_item_theme(t_id, th)
 
-                    with dpg.plot(label="Пофазная Alpha Ph1/2/3 (слева) и PopArt Sigma (справа)", height=265, width=880, tag="plot_alp", crosshairs=True):
+                    with dpg.plot(label="Пофазная Alpha Ph1/2/3 (слева) и PopArt Sigma Ph1/2/3 (справа)", height=265, width=880, tag="plot_alp", crosshairs=True):
                         dpg.add_plot_legend(location=dpg.mvPlot_Location_NorthWest)
                         dpg.add_plot_axis(dpg.mvXAxis, label="Попытка", tag="x_alp")
                         with dpg.plot_axis(dpg.mvYAxis, label="Alpha", tag="y_alp"):
@@ -634,7 +675,9 @@ def _dashboard_process_entry(
                                 dpg.bind_item_theme(t_id, th)
                         with dpg.plot_axis(dpg.mvYAxis, label="PopArt Sigma", tag="y_alp_sig"):
                             for t_id, lbl, th in [
-                                ("s_sig", "[A] Sigma", th_purp),
+                                ("s_sig", "Sigma Ph1", th_purp),
+                                ("s_sig2", "Sigma Ph2", th_gold),
+                                ("s_sig3", "Sigma Ph3", th_band),
                                 ("s_sig_cmp", "[B] Sigma", th_cmp_lav),
                             ]:
                                 dpg.add_line_series([], [], label=lbl, parent="y_alp_sig", tag=t_id)
@@ -840,14 +883,15 @@ def _dashboard_process_entry(
                 state["phase_deaths"] = md["phase_deaths"]
                 state["hover_cache"] = md
                 pcp = md["phase_clear_pcts"]
+                scp = md.get("success_ph_pcts", {1: 0.0, 2: 0.0, 3: 0.0})
 
                 anc_tags = [
-                    f"Ph{p}:{'Feat' if pcp[p] >= 75.0 else '—'}"
+                    f"Ph{p}:{'Feat' if pcp[p] >= 65.0 else '—'}"
                     for p in (1, 2, 3)
                 ]
                 dpg.set_value("kpi_wr_dmg", f"WR:{wr * 100:.0f}% | Max:{md['best_dmg']:.1f}%")
-                dpg.set_value("kpi_boss", f"{boss} (#{int(ep)}) | Ph:{pcp[1]:.0f}/{pcp[2]:.0f}/{pcp[3]:.0f}%")
-                dpg.set_value("kpi_steps", f"{int(steps):,} шагов | Alpha:{alpha:.3f}")
+                dpg.set_value("kpi_boss", f"{boss} (#{int(ep)}) | Clr:{pcp[1]:.0f}/{pcp[2]:.0f}/{pcp[3]:.0f}%")
+                dpg.set_value("kpi_steps", f"{int(steps):,} шагов | Suc:{scp[1]:.0f}/{scp[2]:.0f}/{scp[3]:.0f}%")
                 dpg.set_value("kpi_stage", "Прогрев буфера..." if is_warm else f"Якорь: {' '.join(anc_tags)}")
                 dpg.set_value("kpi_lat_sps", f"{p95:.2f} мс | {sps:.0f} ш/с")
                 dpg.set_value("kpi_ram", f"{ram_mb:.1f} МБ ({ram_r:.1f}x)")
@@ -892,11 +936,16 @@ def _dashboard_process_entry(
                     dpg.set_value("s_inv_cmp", [xlp, cd["inv_ema"][:mll]])
                     dpg.set_value("s_crt", [[], []])
                     dpg.set_value("s_crt_ema", [xlp, md["crt_ema"][:mll]])
+                    dpg.set_value("s_crt_ph1", [[], []])
+                    dpg.set_value("s_crt_ph2", [[], []])
+                    dpg.set_value("s_crt_ph3", [[], []])
                     dpg.set_value("s_crt_cmp", [xlp, cd["crt_ema"][:mll]])
                     dpg.set_value("s_act_ema", [xlp, md["act_ema"][:mll]])
                     dpg.set_value("s_act_cmp", [xlp, cd["act_ema"][:mll]])
-                    dpg.set_value("s_ent", [[], []])
                     dpg.set_value("s_ent_ema", [xlp, md["ent_ema"][:mll]])
+                    dpg.set_value("s_ent_ph1", [[], []])
+                    dpg.set_value("s_ent_ph2", [[], []])
+                    dpg.set_value("s_ent_ph3", [[], []])
                     dpg.set_value("s_ent_cmp", [xlp, cd["ent_ema"][:mll]])
 
                     mal = min(len(md["alpha_eps"]), len(cd["alpha_eps"]))
@@ -908,6 +957,8 @@ def _dashboard_process_entry(
                     dpg.set_value("s_a2_cmp", [xap, cd["alpha_2"][:mal]])
                     dpg.set_value("s_a3_cmp", [xap, cd["alpha_3"][:mal]])
                     dpg.set_value("s_sig", [xap, md["popart_sigma"][:mal]])
+                    dpg.set_value("s_sig2", [[], []])
+                    dpg.set_value("s_sig3", [[], []])
                     dpg.set_value("s_sig_cmp", [xap, cd["popart_sigma"][:mal]])
 
                     sc_map = {"Общее (весь батч)": "all", "Фаза 1": "ph1", "Фаза 2": "ph2", "Фаза 3": "ph3"}
@@ -946,13 +997,19 @@ def _dashboard_process_entry(
                     dpg.set_value("s_inv", [xlp, md["inv_losses"]])
                     dpg.set_value("s_inv_ema", [xlp, md["inv_ema"]])
                     dpg.set_value("s_inv_cmp", [[], []])
+                    xpe = md["ph_metric_eps"]
                     dpg.set_value("s_crt", [xlp, md["critic_losses"]])
                     dpg.set_value("s_crt_ema", [xlp, md["crt_ema"]])
+                    dpg.set_value("s_crt_ph1", [xpe, md["crt_ph1"]])
+                    dpg.set_value("s_crt_ph2", [xpe, md["crt_ph2"]])
+                    dpg.set_value("s_crt_ph3", [xpe, md["crt_ph3"]])
                     dpg.set_value("s_crt_cmp", [[], []])
                     dpg.set_value("s_act_ema", [xlp, md["act_ema"]])
                     dpg.set_value("s_act_cmp", [[], []])
-                    dpg.set_value("s_ent", [xlp, md["entropies"]])
                     dpg.set_value("s_ent_ema", [xlp, md["ent_ema"]])
+                    dpg.set_value("s_ent_ph1", [xpe, md["ent_ph1"]])
+                    dpg.set_value("s_ent_ph2", [xpe, md["ent_ph2"]])
+                    dpg.set_value("s_ent_ph3", [xpe, md["ent_ph3"]])
                     dpg.set_value("s_ent_cmp", [[], []])
                     dpg.set_value("s_a1", [xap, md["alpha_1"]])
                     dpg.set_value("s_a2", [xap, md["alpha_2"]])
@@ -961,6 +1018,8 @@ def _dashboard_process_entry(
                     dpg.set_value("s_a2_cmp", [[], []])
                     dpg.set_value("s_a3_cmp", [[], []])
                     dpg.set_value("s_sig", [xap, md["popart_sigma"]])
+                    dpg.set_value("s_sig2", [xap, md["popart_sigma_2"]])
+                    dpg.set_value("s_sig3", [xap, md["popart_sigma_3"]])
                     dpg.set_value("s_sig_cmp", [[], []])
                     dpg.set_value("top_status_msg", "")
                     dpg.set_value("s_b_right", [xbp, m_b["right"]])

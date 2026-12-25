@@ -89,9 +89,9 @@ class RewardCalculator:
         cur_timer = float(telemetry.get("timer", telemetry.get("episode_timer", 0.0)))
         is_phase_change = bool(telemetry.get("phase_change", False))
 
-        # 1. Урон по боссу (при скипе фазы / секретном боссе обнуляем скачок пула HP > 10% за тик)
+        # 1. Урон по боссу (безусловно обнуляем системное списание пула HP > 120 при скипе фазы, т.к. phase_change задержан на 0.5с в C#)
         boss_dmg = float(telemetry.get("boss_damage", 0.0))
-        if is_phase_change and boss_dmg > 10.0:
+        if boss_dmg > 120.0 or (is_phase_change and boss_dmg > 10.0):
             boss_dmg = 0.0
         if boss_dmg > 0.0:
             reward += boss_dmg * self.boss_dmg_scale
@@ -206,8 +206,9 @@ if __name__ == "__main__":
     r_u1 = rc.compute({"boss_damage": 0.0, "hero_hp": 2, "phase": 1, "timer": 3.0})
     r_u2 = rc.compute({"boss_damage": 0.0, "hero_hp": 1, "phase": 1, "timer": 5.0})
     assert abs(r_u1 - rc.pen_hp3) < 1e-6 and abs(r_u2 - rc.pen_hp3) < 1e-6, f"Штрафы за HP не унифицированы: {r_u1}, {r_u2}"
-    r_skip = rc.compute({"boss_damage": 50.0, "hero_hp": 1, "phase": 2, "phase_change": True, "timer": 6.0})
-    assert abs(r_skip - 0.0) < 1e-6, f"Скип фазы без урона должен давать 0.0 бонуса, получено: {r_skip}"
+    r_skip_tick = rc.compute({"boss_damage": 500.0, "hero_hp": 1, "phase": 1, "phase_change": False, "timer": 6.0})
+    r_skip_pt = rc.compute({"boss_damage": 0.0, "hero_hp": 1, "phase": 2, "phase_change": True, "timer": 6.5})
+    assert abs(r_skip_tick + r_skip_pt) < 1e-6, f"Скип фазы на 500 HP с задержкой 0.5с должен давать 0.0, получено: {r_skip_tick + r_skip_pt}"
     rc.compute({"boss_damage": 25.0, "hero_hp": 1, "phase": 2, "timer": 7.0})
     r_pt = rc.compute({"boss_damage": 0.0, "hero_hp": 1, "phase": 3, "phase_change": True, "timer": 8.0})
     assert abs(r_pt - 0.80) < 1e-6, f"После >= 20 HP урона бонус смены фазы должен быть 0.80, получено: {r_pt}"

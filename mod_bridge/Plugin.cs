@@ -28,11 +28,13 @@ namespace CupheadRLBridge
         public string SceneName = "";
         public string LevelMode = "Level"; // Level / Plane / Arcade
 
-        // Боевая телеметрия для наград и оверлея
+        // Боевая телеметрия для наград и оверлея (с 0.50с буфером задержки смены фазы)
         public float BossHpCurrent = 0f;
         public float BossHpMax = 1f;
         public float PhaseHpPercent = 100f;
         public int BossPhase = 1;
+        public int RawBossPhase = 1;
+        public float PhaseTransitionTimer = 0f;
         public int BossPhaseTotal = 1;
         public bool CombatActive = false;
 
